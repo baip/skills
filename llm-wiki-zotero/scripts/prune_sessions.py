@@ -4,6 +4,8 @@
   python3 prune_sessions.py WIKI [WIKI ...]                 # dry run: loop sessions idle for over 24 hours
   python3 prune_sessions.py WIKI --agent claude --hours 48  # one agent only, a different age
   python3 prune_sessions.py WIKI --interactive               # also interactive and app sessions in the wiki
+  python3 prune_sessions.py WIKI --headless                  # also headless sessions with any other prompt
+  python3 prune_sessions.py WIKI -v                         # list each session (-vv: with first and last prompt)
   python3 prune_sessions.py WIKI --delete                   # delete them
 
 A loop session is selected only if all of these hold:
@@ -13,10 +15,13 @@ A loop session is selected only if all of these hold:
   - neither it nor any of its subagents has written anything within --hours. Keep --hours above the loop's
     --max-wait-hours (default 6): a loop waiting for a usage limit to reset resumes the same session.
 
+A session keeps the folder it started in: after a wiki moves, pass its old path too (it need not exist).
+
 --interactive also selects the interactive and app sessions in those folders (Codex in a terminal, VS Code or the
 ChatGPT app; Claude Code in a terminal or VS Code), whatever their first prompt, by the same folder and age rules.
-Other headless sessions are never selected. A Claude Code session that is still open (listed in ~/.claude/sessions/
-with a live process) is never selected. Codex keeps no such list: an open Codex window whose session has been idle
+--headless also selects the other headless sessions in those folders (`codex exec`, `claude -p`, Agent SDK runs),
+whatever their first prompt, by the same rules. A Claude Code session that is still open (listed in
+~/.claude/sessions/ with a live process) is never selected. Codex keeps no such list: an open Codex window whose session has been idle
 for --hours is selected, so close it first or raise --hours.
 
 Codex: the session, its subagents and its auto-review threads are deleted with `codex delete --force`, children first.
@@ -41,6 +46,7 @@ from pathlib import Path
 
 CODEX_APP = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 PROMPTS = ("Continue ingestion", "Ingest ")
+CODEX_HEADLESS = ("exec", "mcp")
 
 
 def is_loop_prompt(msg):
@@ -64,27 +70,65 @@ def newest_mtime(paths):
 
 
 class Session:
-    def __init__(self, agent, kind, sid, cwd, last, threads, paths, delete_ids=()):
+    def __init__(self, agent, kind, sid, cwd, last, threads, paths, delete_ids=(), transcript=None):
         self.agent, self.kind, self.sid, self.cwd, self.last = agent, kind, sid, cwd, last
+        self.transcript = transcript
         self.threads, self.paths, self.delete_ids = threads, list(paths), list(delete_ids)
 
 
 # ---------- Codex ----------
 
-def first_line(path):
+def open_rollout(path, mode="rb"):
+    """The rollout file, or its zstd-compressed copy (Python 3.14+), opened for reading; None if neither opens."""
+    if not path:                   # a thread that never wrote a rollout
+        return None
     p = Path(path)
     try:
         if p.exists():
-            with open(p, "rb") as f:
-                return f.readline()
+            return open(p, mode) if "b" in mode else open(p, mode, errors="replace")
         z = Path(str(p) + ".zst")
         if z.exists():
-            from compression import zstd   # Python 3.14+
-            with zstd.open(z, "rb") as f:
-                return f.readline()
+            from compression import zstd
+            return zstd.open(z, mode) if "b" in mode else zstd.open(z, mode, errors="replace")
     except (OSError, ImportError):
         pass
-    return b""
+    return None
+
+
+def first_line(path):
+    f = open_rollout(path)
+    if f is None:
+        return b""
+    with f:
+        return f.readline()
+
+
+def is_prompt_text(t):
+    """A prompt the person typed, not text the agent injects (instructions, environment, notices, commands)."""
+    return bool(t) and not t.startswith(("<", "# AGENTS.md"))
+
+
+def codex_prompts(path):
+    """(first, last) prompt typed in a Codex session's rollout."""
+    first = last = None
+    f = open_rollout(path, "rt")
+    if f is None:
+        return None, None
+    with f:
+        for line in f:
+            if '"user"' not in line:
+                continue
+            try:
+                p = json.loads(line).get("payload") or {}
+            except ValueError:
+                continue
+            if p.get("type") != "message" or p.get("role") != "user":
+                continue
+            for x in p.get("content") or []:
+                t = (x.get("text") or "").strip() if isinstance(x, dict) else ""
+                if is_prompt_text(t):
+                    first, last = first or t, t
+    return first, last
 
 
 def guardian_parent(path):
@@ -94,7 +138,7 @@ def guardian_parent(path):
         return None
 
 
-def codex_sessions(in_wiki, interactive=False):
+def codex_sessions(in_wiki, interactive=False, headless=False):
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
     dbp = home / "state_5.sqlite"
     if not dbp.exists():
@@ -123,15 +167,18 @@ def codex_sessions(in_wiki, interactive=False):
     for tid, _, _, source, cwd, msg in rows:
         if not in_wiki(cwd):
             continue
-        if source == "exec" and is_loop_prompt(msg):
-            kind = "loop"
-        elif interactive and source != "exec" and not source.startswith("{"):   # "{...}": subagent, auto-review
-            kind = "interactive"
+        if source.startswith("{"):          # subagent or auto-review thread, deleted with its session
+            continue
+        if source in CODEX_HEADLESS:
+            kind = "loop" if is_loop_prompt(msg) else "headless" if headless else None
         else:
+            kind = "interactive" if interactive else None
+        if not kind:
             continue
         ids = tree(tid)
-        paths = [p for i in ids for p in (info[i][1], info[i][1] + ".zst") if Path(p).exists()]
-        out.append(Session("codex", kind, tid, cwd, max(info[i][2] for i in ids), len(ids), paths, ids))
+        paths = [p for i in ids if info[i][1] for p in (info[i][1], info[i][1] + ".zst") if Path(p).exists()]
+        out.append(Session("codex", kind, tid, cwd, max(info[i][2] for i in ids), len(ids), paths, ids,
+                           transcript=info[tid][1]))
     return out
 
 
@@ -170,6 +217,33 @@ def claude_first_prompt(path):
     return None, "", ""
 
 
+def claude_prompts(path):
+    """(first, last) prompt typed in a Claude Code transcript."""
+    first = last = None
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if '"user"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") != "user" or d.get("isMeta") or d.get("isCompactSummary"):
+                    continue
+                c = (d.get("message") or {}).get("content")
+                if isinstance(c, list):
+                    if any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c):
+                        continue
+                    c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+                t = c.strip() if isinstance(c, str) else ""
+                if is_prompt_text(t):
+                    first, last = first or t, t
+    except OSError:
+        pass
+    return first, last
+
+
 def open_claude_sessions(home):
     """Ids of the Claude Code sessions whose process is alive, from the sessions/<pid>.json files it keeps."""
     ids = set()
@@ -186,7 +260,7 @@ def open_claude_sessions(home):
     return ids
 
 
-def claude_sessions(in_wiki, interactive=False):
+def claude_sessions(in_wiki, interactive=False, headless=False):
     """(sessions, number skipped because they are open)."""
     home = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
     running = open_claude_sessions(home)
@@ -195,11 +269,11 @@ def claude_sessions(in_wiki, interactive=False):
         entry, cwd, prompt = claude_first_prompt(t)
         if not in_wiki(cwd):
             continue
-        if entry == "sdk-cli" and is_loop_prompt(prompt):
-            kind = "loop"
-        elif interactive and entry != "sdk-cli":
-            kind = "interactive"
+        if (entry or "").startswith("sdk"):      # sdk-cli: `claude -p`; sdk-ts, sdk-py: Agent SDK
+            kind = "loop" if entry == "sdk-cli" and is_loop_prompt(prompt) else "headless" if headless else None
         else:
+            kind = "interactive" if interactive else None
+        if not kind:
             continue
         sid, folder = Path(t).stem, t[:-len(".jsonl")]
         if sid in running:
@@ -208,7 +282,7 @@ def claude_sessions(in_wiki, interactive=False):
         paths = [t, folder] + [str(home / d / sid) for d in ("file-history", "session-env", "tasks")]
         paths = [p for p in paths if Path(p).exists()]
         threads = 1 + len(glob.glob(os.path.join(folder, "subagents", "*.jsonl")))
-        out.append(Session("claude", kind, sid, cwd, newest_mtime([t, folder]), threads, paths))
+        out.append(Session("claude", kind, sid, cwd, newest_mtime([t, folder]), threads, paths, transcript=t))
     return out, skipped
 
 
@@ -232,8 +306,11 @@ def main(argv=None):
     ap.add_argument("--hours", type=float, default=24, help="minimum idle time (default: %(default)s)")
     ap.add_argument("--interactive", action="store_true",
                     help="also select interactive and app sessions in the wikis, whatever their first prompt")
+    ap.add_argument("--headless", action="store_true",
+                    help="also select headless sessions in the wikis whose first prompt is not the loop's")
     ap.add_argument("--delete", action="store_true", help="delete; without it, only list what would be deleted")
-    ap.add_argument("-v", "--verbose", action="store_true", help="list every session, not only the totals")
+    ap.add_argument("-v", "--verbose", action="count", default=0,
+                    help="list every session, not only the totals; -vv also shows its first and last prompt")
     a = ap.parse_args(argv)
 
     roots = [os.path.realpath(os.path.expanduser(w)) for w in a.wiki]
@@ -246,9 +323,9 @@ def main(argv=None):
 
     found, open_ = [], 0
     if a.agent in ("codex", "all"):
-        found += codex_sessions(in_wiki, a.interactive)
+        found += codex_sessions(in_wiki, a.interactive, a.headless)
     if a.agent in ("claude", "all"):
-        sessions, open_ = claude_sessions(in_wiki, a.interactive)
+        sessions, open_ = claude_sessions(in_wiki, a.interactive, a.headless)
         found += sessions
     cutoff = time.time() - a.hours * 3600
     selected = sorted((s for s in found if s.last < cutoff), key=lambda s: s.last)
@@ -261,7 +338,8 @@ def main(argv=None):
         g[2] += size_of(s.paths)
     for (agent, kind, w), (n, m, b) in sorted(groups.items()):
         print(f"{agent:6s} {kind:11s} {n:5d} sessions {m:6d} threads {b / 1e9:6.2f} GB  {w}")
-    what = "loop and interactive" if a.interactive else "loop"
+    kinds = ["loop"] + ["headless"] * a.headless + ["interactive"] * a.interactive
+    what = kinds[0] if len(kinds) == 1 else " and ".join(kinds) if len(kinds) == 2 else "loop, headless, and interactive"
     print(f"Total: {len(selected)} {what} sessions idle over {a.hours:g} h, "
           f"{sum(g[2] for g in groups.values()) / 1e9:.2f} GB. Kept {len(found) - len(selected)} recent sessions"
           + (f" and {open_} open Claude Code sessions." if open_ else "."))
@@ -269,6 +347,10 @@ def main(argv=None):
         for s in selected:
             t = time.strftime("%Y-%m-%d %H:%M", time.localtime(s.last))
             print(f"  {s.agent:6s} {s.kind:11s} {s.sid}  last write {t}  {s.threads:4d} threads  {s.cwd}")
+            if a.verbose > 1:
+                first, last = (codex_prompts if s.agent == "codex" else claude_prompts)(s.transcript)
+                for label, text in (("first", first), ("last", last)):
+                    print(f"      {label} prompt: {' '.join((text or '(none)').split())[:120]}")
     if not a.delete:
         print("Dry run. Add --delete to delete them.")
         return 0

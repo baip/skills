@@ -133,8 +133,9 @@ items. A (page, cause) in the ledger is never queued again.
   the current phase.
   Codex and Claude Code keep every loop session and its subagents. `python3 .../scripts/prune_sessions.py <wiki>`
   lists those idle for over 24 hours (`--hours N` to change, `--agent codex|claude` for one agent), and `--delete`
-  deletes them. `--interactive` adds the interactive and app sessions in the wiki, whatever their prompt. A Claude
-  Code session still open is never selected, but an open Codex window idle that long is, so close it first.
+  deletes them. `--interactive` adds the interactive and app sessions in the wiki, and `--headless` the other
+  headless sessions, whatever their prompt. `-v` lists each session, and `-vv` adds its first and last prompt.
+  A Claude Code session still open is never selected, but an open Codex window idle that long is, so close it first.
   To begin a new batch the same way, add `--start "Ingest the documents in <folder>"`: only the first session gets that
   request, and every later one gets "Continue ingestion".
   Add `--after-phase "qmd embed && qmd cleanup"` where qmd is set up: it runs after each committed phase, outside the

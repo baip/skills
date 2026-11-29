@@ -47,7 +47,12 @@ class Prune(unittest.TestCase):
 
         def thread(tid, source, cwd, msg, updated, parent=None):
             p = rollouts / f"rollout-{tid}.jsonl"
-            p.write_text(json.dumps({"type": "session_meta", "payload": {"id": tid, "parent_thread_id": parent}}) + "\n")
+            lines = [{"type": "session_meta", "payload": {"id": tid, "parent_thread_id": parent}}]
+            for text in ("# AGENTS.md instructions", "<environment_context>", msg, f"{msg}, again" if msg else ""):
+                if text:
+                    lines.append({"type": "response_item", "payload": {"type": "message", "role": "user",
+                                                                       "content": [{"type": "input_text", "text": text}]}})
+            p.write_text("".join(json.dumps(x) + "\n" for x in lines))
             db.execute("insert into threads values (?,?,?,?,?,?)", (tid, str(p), int(updated), source, str(cwd), msg))
 
         thread("loop", "exec", self.wiki, "Continue ingestion", OLD)                 # old loop session
@@ -60,6 +65,7 @@ class Prune(unittest.TestCase):
         thread("tui", "cli", self.wiki, "Continue ingestion", OLD)                   # interactive
         thread("ask", "exec", self.wiki, "What is in this wiki?", OLD)               # other prompt
         thread("away", "exec", self.other, "Continue ingestion", OLD)                # other folder
+        db.execute("insert into threads values ('empty', '', ?, 'cli', ?, '')", (int(OLD), str(self.wiki)))  # no rollout
         db.commit()
         db.close()
 
@@ -69,8 +75,13 @@ class Prune(unittest.TestCase):
 
         def session(sid, entry, cwd, prompt, mtime, subagent=True):
             t = proj / f"{sid}.jsonl"
-            t.write_text(json.dumps({"type": "user", "entrypoint": entry, "cwd": str(cwd),
-                                     "message": {"role": "user", "content": prompt}}) + "\n")
+            later = [{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "x"}]}},
+                     {"type": "user", "isMeta": True, "message": {"role": "user", "content": "meta"}},
+                     {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "Thanks, stop"}]}},
+                     {"type": "user", "message": {"role": "user", "content": "<task-notification>done"}}]
+            t.write_text("".join(json.dumps(x) + "\n" for x in [
+                {"type": "user", "entrypoint": entry, "cwd": str(cwd), "message": {"role": "user", "content": prompt}},
+                *later]))
             files = [t]
             if subagent:
                 s = proj / sid / "subagents" / "agent-a.jsonl"
@@ -90,6 +101,7 @@ class Prune(unittest.TestCase):
         session("c-vscode", "claude-vscode", self.wiki / "sub", "What does this page cite?", OLD)
         session("c-open", "cli", self.wiki, "Fix the lint warnings", OLD)
         session("c-ask", "sdk-cli", self.wiki, "Summarize the log", OLD)            # headless, other prompt
+        session("c-sdk", "sdk-py", self.wiki, "Agent SDK task", OLD)                # Agent SDK
         running = self.claude / "sessions"
         running.mkdir()
         (running / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "c-open"}))
@@ -129,15 +141,15 @@ class Prune(unittest.TestCase):
 
     def test_interactive(self):
         code, out = self.run_prune("--interactive", "-v")
-        self.assertIn("Total: 6 loop and interactive sessions", out)
+        self.assertIn("Total: 7 loop and interactive sessions", out)
         self.assertIn("and 1 open Claude Code sessions", out)
-        for sid in ("loop", "tui", "c-loop", "c-start", "c-tui", "c-vscode"):
+        for sid in ("loop", "tui", "empty", "c-loop", "c-start", "c-tui", "c-vscode"):
             self.assertIn(f" {sid} ", out)
-        for sid in ("fresh", "ask", "away", "c-new", "c-away", "c-open", "c-ask"):
+        for sid in ("fresh", "ask", "away", "c-new", "c-away", "c-open", "c-ask", "c-sdk"):
             self.assertNotIn(f" {sid} ", out)
         code, _ = self.run_prune("--interactive", "--delete")
         self.assertEqual(code, 0)
-        self.assertEqual(sorted(self.log.read_text().split()), ["guard", "loop", "reader", "tui"])
+        self.assertEqual(sorted(self.log.read_text().split()), ["empty", "guard", "loop", "reader", "tui"])
         proj = self.claude / "projects" / "-wiki"
         for sid in ("c-tui", "c-vscode"):
             self.assertFalse((proj / f"{sid}.jsonl").exists())
@@ -149,6 +161,31 @@ class Prune(unittest.TestCase):
         _, out = self.run_prune("--agent", "claude", "-v")
         self.assertIn("Total: 2 loop sessions", out)
         self.assertNotIn("codex", out)
+
+
+    def test_headless(self):
+        code, out = self.run_prune("--headless", "-v")
+        self.assertIn("Total: 6 loop and headless sessions", out)
+        for sid in ("loop", "ask", "c-loop", "c-start", "c-ask", "c-sdk"):
+            self.assertIn(f" {sid} ", out)
+        for sid in ("tui", "fresh", "away", "c-tui", "c-vscode", "c-open", "c-new"):
+            self.assertNotIn(f" {sid} ", out)
+        _, out = self.run_prune("--headless", "--interactive")
+        self.assertIn("Total: 10 loop, headless, and interactive sessions", out)
+        self.assertIn("0.00 GB", out)        # the thread without a rollout adds no size
+        self.run_prune("--headless", "--delete")
+        self.assertEqual(sorted(self.log.read_text().split()), ["ask", "guard", "loop", "reader"])
+        self.assertFalse((self.claude / "projects" / "-wiki" / "c-sdk.jsonl").exists())
+        self.assertTrue((self.claude / "projects" / "-wiki" / "c-tui.jsonl").exists())
+
+    def test_prompts(self):
+        _, out = self.run_prune("-v")
+        self.assertNotIn("first prompt", out)
+        _, out = self.run_prune("-vv")
+        self.assertIn("first prompt: Continue ingestion\n      last prompt: Continue ingestion, again", out)   # codex
+        self.assertIn("first prompt: Continue ingestion, but use 2 subagents\n      last prompt: Thanks, stop", out)
+        self.assertNotIn("AGENTS.md", out)
+        self.assertNotIn("task-notification", out)
 
 
 if __name__ == "__main__":
