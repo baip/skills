@@ -3,14 +3,21 @@
 
   python3 prune_sessions.py WIKI [WIKI ...]                 # dry run: loop sessions idle for over 24 hours
   python3 prune_sessions.py WIKI --agent claude --hours 48  # one agent only, a different age
+  python3 prune_sessions.py WIKI --interactive               # also interactive and app sessions in the wiki
   python3 prune_sessions.py WIKI --delete                   # delete them
 
-A session is selected only if all of these hold:
-  - it ran headless, as the loop runs it (`codex exec`, `claude -p`), never an interactive or app session,
+A loop session is selected only if all of these hold:
+  - it ran headless, as the loop runs it (`codex exec`, `claude -p`),
   - its folder is one of the WIKI folders or inside one,
   - its first prompt starts with "Continue ingestion" or "Ingest " (the loop's prompt or its --start request),
   - neither it nor any of its subagents has written anything within --hours. Keep --hours above the loop's
     --max-wait-hours (default 6): a loop waiting for a usage limit to reset resumes the same session.
+
+--interactive also selects the interactive and app sessions in those folders (Codex in a terminal, VS Code or the
+ChatGPT app; Claude Code in a terminal or VS Code), whatever their first prompt, by the same folder and age rules.
+Other headless sessions are never selected. A Claude Code session that is still open (listed in ~/.claude/sessions/
+with a live process) is never selected. Codex keeps no such list: an open Codex window whose session has been idle
+for --hours is selected, so close it first or raise --hours.
 
 Codex: the session, its subagents and its auto-review threads are deleted with `codex delete --force`, children first.
 The script reads ~/.codex/state_5.sqlite (or $CODEX_HOME) and the first line of each auto-review rollout.
@@ -57,8 +64,8 @@ def newest_mtime(paths):
 
 
 class Session:
-    def __init__(self, agent, sid, cwd, last, threads, paths, delete_ids=()):
-        self.agent, self.sid, self.cwd, self.last = agent, sid, cwd, last
+    def __init__(self, agent, kind, sid, cwd, last, threads, paths, delete_ids=()):
+        self.agent, self.kind, self.sid, self.cwd, self.last = agent, kind, sid, cwd, last
         self.threads, self.paths, self.delete_ids = threads, list(paths), list(delete_ids)
 
 
@@ -87,7 +94,7 @@ def guardian_parent(path):
         return None
 
 
-def codex_sessions(in_wiki):
+def codex_sessions(in_wiki, interactive=False):
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
     dbp = home / "state_5.sqlite"
     if not dbp.exists():
@@ -114,11 +121,17 @@ def codex_sessions(in_wiki):
 
     out = []
     for tid, _, _, source, cwd, msg in rows:
-        if source != "exec" or not in_wiki(cwd) or not is_loop_prompt(msg):
+        if not in_wiki(cwd):
+            continue
+        if source == "exec" and is_loop_prompt(msg):
+            kind = "loop"
+        elif interactive and source != "exec" and not source.startswith("{"):   # "{...}": subagent, auto-review
+            kind = "interactive"
+        else:
             continue
         ids = tree(tid)
         paths = [p for i in ids for p in (info[i][1], info[i][1] + ".zst") if Path(p).exists()]
-        out.append(Session("codex", tid, cwd, max(info[i][2] for i in ids), len(ids), paths, ids))
+        out.append(Session("codex", kind, tid, cwd, max(info[i][2] for i in ids), len(ids), paths, ids))
     return out
 
 
@@ -157,19 +170,46 @@ def claude_first_prompt(path):
     return None, "", ""
 
 
-def claude_sessions(in_wiki):
+def open_claude_sessions(home):
+    """Ids of the Claude Code sessions whose process is alive, from the sessions/<pid>.json files it keeps."""
+    ids = set()
+    for f in (home / "sessions").glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+            os.kill(int(d.get("pid") or f.stem), 0)
+        except PermissionError:
+            pass                   # alive, owned by another user
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if isinstance(d.get("sessionId"), str):
+            ids.add(d["sessionId"])
+    return ids
+
+
+def claude_sessions(in_wiki, interactive=False):
+    """(sessions, number skipped because they are open)."""
     home = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
-    out = []
+    running = open_claude_sessions(home)
+    out, skipped = [], 0
     for t in glob.glob(str(home / "projects" / "*" / "*.jsonl")):
         entry, cwd, prompt = claude_first_prompt(t)
-        if entry != "sdk-cli" or not in_wiki(cwd) or not is_loop_prompt(prompt):
+        if not in_wiki(cwd):
+            continue
+        if entry == "sdk-cli" and is_loop_prompt(prompt):
+            kind = "loop"
+        elif interactive and entry != "sdk-cli":
+            kind = "interactive"
+        else:
             continue
         sid, folder = Path(t).stem, t[:-len(".jsonl")]
+        if sid in running:
+            skipped += 1
+            continue
         paths = [t, folder] + [str(home / d / sid) for d in ("file-history", "session-env", "tasks")]
         paths = [p for p in paths if Path(p).exists()]
         threads = 1 + len(glob.glob(os.path.join(folder, "subagents", "*.jsonl")))
-        out.append(Session("claude", sid, cwd, newest_mtime([t, folder]), threads, paths))
-    return out
+        out.append(Session("claude", kind, sid, cwd, newest_mtime([t, folder]), threads, paths))
+    return out, skipped
 
 
 def claude_delete(s):
@@ -187,9 +227,11 @@ def claude_delete(s):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("wiki", nargs="+", help="wiki folder whose loop sessions to prune")
+    ap.add_argument("wiki", nargs="+", help="wiki folder whose sessions to prune")
     ap.add_argument("--agent", choices=["codex", "claude", "all"], default="all")
     ap.add_argument("--hours", type=float, default=24, help="minimum idle time (default: %(default)s)")
+    ap.add_argument("--interactive", action="store_true",
+                    help="also select interactive and app sessions in the wikis, whatever their first prompt")
     ap.add_argument("--delete", action="store_true", help="delete; without it, only list what would be deleted")
     ap.add_argument("-v", "--verbose", action="store_true", help="list every session, not only the totals")
     a = ap.parse_args(argv)
@@ -202,28 +244,31 @@ def main(argv=None):
         cwd = os.path.realpath(cwd)
         return any(cwd == r or cwd.startswith(r + os.sep) for r in roots)
 
-    found = []
+    found, open_ = [], 0
     if a.agent in ("codex", "all"):
-        found += codex_sessions(in_wiki)
+        found += codex_sessions(in_wiki, a.interactive)
     if a.agent in ("claude", "all"):
-        found += claude_sessions(in_wiki)
+        sessions, open_ = claude_sessions(in_wiki, a.interactive)
+        found += sessions
     cutoff = time.time() - a.hours * 3600
     selected = sorted((s for s in found if s.last < cutoff), key=lambda s: s.last)
 
     groups = {}
     for s in selected:
-        g = groups.setdefault((s.agent, os.path.realpath(s.cwd)), [0, 0, 0])
+        g = groups.setdefault((s.agent, s.kind, os.path.realpath(s.cwd)), [0, 0, 0])
         g[0] += 1
         g[1] += s.threads
         g[2] += size_of(s.paths)
-    for (agent, w), (n, m, b) in sorted(groups.items()):
-        print(f"{agent:6s} {n:5d} sessions {m:6d} threads {b / 1e9:6.2f} GB  {w}")
-    print(f"Total: {len(selected)} loop sessions idle over {a.hours:g} h, "
-          f"{sum(g[2] for g in groups.values()) / 1e9:.2f} GB. Kept {len(found) - len(selected)} recent loop sessions.")
+    for (agent, kind, w), (n, m, b) in sorted(groups.items()):
+        print(f"{agent:6s} {kind:11s} {n:5d} sessions {m:6d} threads {b / 1e9:6.2f} GB  {w}")
+    what = "loop and interactive" if a.interactive else "loop"
+    print(f"Total: {len(selected)} {what} sessions idle over {a.hours:g} h, "
+          f"{sum(g[2] for g in groups.values()) / 1e9:.2f} GB. Kept {len(found) - len(selected)} recent sessions"
+          + (f" and {open_} open Claude Code sessions." if open_ else "."))
     if a.verbose:
         for s in selected:
             t = time.strftime("%Y-%m-%d %H:%M", time.localtime(s.last))
-            print(f"  {s.agent:6s} {s.sid}  last write {t}  {s.threads:4d} threads  {s.cwd}")
+            print(f"  {s.agent:6s} {s.kind:11s} {s.sid}  last write {t}  {s.threads:4d} threads  {s.cwd}")
     if not a.delete:
         print("Dry run. Add --delete to delete them.")
         return 0

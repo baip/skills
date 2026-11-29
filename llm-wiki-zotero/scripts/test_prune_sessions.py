@@ -87,6 +87,13 @@ class Prune(unittest.TestCase):
         session("c-new", "sdk-cli", self.wiki, "Continue ingestion", time.time())
         session("c-tui", "cli", self.wiki, "Continue ingestion", OLD)
         session("c-away", "sdk-cli", self.other, "Continue ingestion", OLD)
+        session("c-vscode", "claude-vscode", self.wiki / "sub", "What does this page cite?", OLD)
+        session("c-open", "cli", self.wiki, "Fix the lint warnings", OLD)
+        session("c-ask", "sdk-cli", self.wiki, "Summarize the log", OLD)            # headless, other prompt
+        running = self.claude / "sessions"
+        running.mkdir()
+        (running / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "c-open"}))
+        (running / "99999999.json").write_text(json.dumps({"pid": 99999999, "sessionId": "c-tui"}))   # dead
 
     def run_prune(self, *args):
         out = io.StringIO()
@@ -101,7 +108,7 @@ class Prune(unittest.TestCase):
         self.assertIn("Kept 2 recent", out)
         for sid in ("loop", "c-loop", "c-start"):
             self.assertIn(f" {sid} ", out)
-        for sid in ("fresh", "tui", "ask", "away", "c-new", "c-tui", "c-away"):
+        for sid in ("fresh", "tui", "ask", "away", "c-new", "c-tui", "c-away", "c-vscode", "c-open", "c-ask"):
             self.assertNotIn(f" {sid} ", out)
         self.assertFalse(self.log.exists())
         self.assertTrue((self.claude / "projects" / "-wiki" / "c-loop.jsonl").exists())
@@ -119,6 +126,24 @@ class Prune(unittest.TestCase):
         for sid in ("c-new", "c-tui", "c-away"):
             self.assertTrue((proj / f"{sid}.jsonl").exists())
             self.assertTrue((self.claude / "session-env" / sid).exists())
+
+    def test_interactive(self):
+        code, out = self.run_prune("--interactive", "-v")
+        self.assertIn("Total: 6 loop and interactive sessions", out)
+        self.assertIn("and 1 open Claude Code sessions", out)
+        for sid in ("loop", "tui", "c-loop", "c-start", "c-tui", "c-vscode"):
+            self.assertIn(f" {sid} ", out)
+        for sid in ("fresh", "ask", "away", "c-new", "c-away", "c-open", "c-ask"):
+            self.assertNotIn(f" {sid} ", out)
+        code, _ = self.run_prune("--interactive", "--delete")
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.log.read_text().split()), ["guard", "loop", "reader", "tui"])
+        proj = self.claude / "projects" / "-wiki"
+        for sid in ("c-tui", "c-vscode"):
+            self.assertFalse((proj / f"{sid}.jsonl").exists())
+            self.assertFalse((self.claude / "file-history" / sid).exists())
+        for sid in ("c-open", "c-ask", "c-new"):
+            self.assertTrue((proj / f"{sid}.jsonl").exists())
 
     def test_agent_filter(self):
         _, out = self.run_prune("--agent", "claude", "-v")
