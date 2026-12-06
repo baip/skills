@@ -139,3 +139,18 @@ enabled = true
 ```
 
 Never invent a feed URL or sender address. If the user does not have one yet, add the channel with `enabled = false` and tell them what to fill in.
+
+## Optional request headers
+
+By default scan.py sends one honest User-Agent on every request. A channel can opt in to different headers with `headers`, for a site whose bot filter refuses a bare script request but accepts a normal page request:
+
+```toml
+headers = "browser-navigation"      # a named preset: the headers a browser sends when it opens a page
+# or a table:  headers = { "Accept-Language" = "en-US" }
+```
+
+- Off by default. Only the user may turn it on, per channel, and the profile comment should say so.
+- Supported by the `page`, `web` and `rss` handlers and by `check --blocked` for that channel. Sitemap channels do not use it.
+- It changes request headers only. It does not run JavaScript, solve challenges or change where requests come from. A challenge or denial page is still reported as blocked.
+- Test it with `scan.py check --channel <id>`, and run the same check with the line removed to confirm the headers are what makes the difference.
+- Example: `program-sony-research-award`, if the user opts in. Sony's Akamai filter returned 403 for a script with a browser User-Agent and Accept header only, and 200 once the full navigation set above was sent.

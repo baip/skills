@@ -77,4 +77,4 @@ Options in order of preference, all tested 2026-10-09 except where noted:
 4. A self-hosted page-change monitor such as changedetection.io, which can render JavaScript and send notifications. Not tested here.
 5. A browser agent working in the user's own browser session, for pages behind a login. Semi-manual.
 
-Robots rules apply by default. `umass.infoready4.com/robots.txt` disallows all automated agents (`Disallow: /`), so the UMass limited-submission table is a manual channel unless the user overrides robots.txt for it, in which case the `browser` handler reads it (see `institutions/umass-amherst.md`).
+Robots rules apply by default. `umass.infoready4.com/robots.txt` disallows all automated agents (`Disallow: /`), so the UMass limited-submission table is a manual channel unless the user overrides robots.txt for it, in which case the `browser` handler reads it (see `institutions/umass-amherst.md`). InfoReady pages are built by JavaScript: a browser agent should load the page, wait about 5 seconds, then read the text. Rows with past dates stay on the page.

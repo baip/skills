@@ -39,7 +39,7 @@ Some sites put a bot-protection service in front of every page: Cloudflare (Sloa
 
 These blocks come and go. On 2026-12-05 www.beckman-foundation.org and www.moore.org (pages and sitemap) answered scripts with a Cloudflare challenge (HTTP 403, `cf-mitigated: challenge`). On 2026-12-06 scan.py's own request reached the Beckman and Sloan pages while a plain `curl` request to Beckman was still refused, and Moore still answered with a challenge. So treat every entry here as a snapshot, and re-check with `scan.py check --blocked`.
 
-scan.py identifies itself honestly and does not try to get past them: it does not pretend to be a browser, run a disguised headless browser, or solve challenges. It recognizes the challenge pages, reports the channel as "blocked by bot protection", lists it under "Blocked by bot protection: check these in your own browser" in the scan output, and retries it next run.
+By default scan.py identifies itself honestly and does not try to get past them (the one exception is a channel the user has explicitly opted in with the optional `headers` setting, see `references/channels.md`): it does not pretend to be a browser, run a disguised headless browser, or solve challenges. It recognizes the challenge pages, reports the channel as "blocked by bot protection", lists it under "Blocked by bot protection: check these in your own browser" in the scan output, and retries it next run.
 
 The way to "check it like the user would" is to have the user's own browser do it:
 
@@ -105,3 +105,4 @@ Checked 2026-11-04 by fetching each page, except where marked **S** (secondary s
 | Global Science Summit Programme | Novo Nordisk Foundation | Open, international teams of 2 or 3 groups. The 2026 topic was digital and AI tools for cardiometabolic disease | 2026 closed September 1, 2026 | The foundation's feed of all grant calls |
 | Chen Institute and Science Prize for AI Accelerated Research | Tianqiao and Chrissy Chen Institute, run by Science (AAAS) | Essay prize for early-career scientists in AI-related fields, degree within the last 10 years | entry period ends December 13, 2026, 11:59 p.m. Eastern | Page watch of the contest rules. Newsletter: `https://cheninstitute.us17.list-manage.com/subscribe?u=52012dde9962674edda12541c&id=d582baebcb`. science.org pages use Cloudflare |
 | UL Research Institutes Discoveries Grant = Discoveries in Safety Grants | UL Research Institutes (nonprofit) | Open, letter of intent first, global, current grantees excluded. 2026 topics included recovering critical minerals from energy storage | 2026 closed. The previous call opened December 3, 2025 with letters due January 27, 2026 | Page watch of the grants page, where all calls are posted |
+

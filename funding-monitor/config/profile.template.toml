@@ -658,6 +658,9 @@ name = "Sony Research Award Program (Focused Research Award)"
 covers = "Sony Focused Research Awards on Sony-chosen themes, US, Canada, India and listed European countries. The site blocks scripts, so check it in your own browser"
 means = "manual"
 check_in_browser = true
+# Optional, off by default: only the user may opt in. Sends browser-style request headers
+# (see references/channels.md, "Optional request headers"), with handler = "page" in place of means = "manual".
+# headers = "browser-navigation"
 url = "https://www.sony.com/en/SonyInfo/research-award-program/"
 agency = "Sony Group Corporation"
 months = [6, 7, 8, 9]            # from a month before the call opens

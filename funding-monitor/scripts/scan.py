@@ -192,6 +192,38 @@ class BlockedError(urllib.error.URLError):
     """The site answered with a bot-protection page instead of the content."""
 
 
+# Optional per-channel request headers, OFF by default. A channel may set `headers = "browser-navigation"`
+# (a named preset) or a TOML table of header names and values. The preset sends the headers a browser
+# sends for a normal page visit, for a site whose bot filter refuses a bare script request but accepts
+# a plain page request. It does not run JavaScript, solve challenges or hide where requests come from,
+# and a challenge or denial page is still reported as blocked. Only the user may turn it on for a
+# channel. See references/channels.md ("Optional request headers").
+HEADER_PRESETS = {
+    "browser-navigation": {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+    },
+}
+
+
+def _channel_headers(ch: dict) -> dict | None:
+    """Headers a channel asks for, or None (the default: scan.py's own honest User-Agent)."""
+    h = ch.get("headers")
+    if not h:
+        return None
+    if isinstance(h, str):
+        if h not in HEADER_PRESETS:
+            raise ValueError(f"{ch.get('id', '?')}: unknown headers preset {h!r} (known: {', '.join(HEADER_PRESETS)})")
+        return dict(HEADER_PRESETS[h])
+    return {str(k): str(v) for k, v in dict(h).items()}
+
+
 def _blocked_by(body: bytes) -> str:
     if len(body) > 150_000:  # challenge pages are small; real pages may mention these words
         return ""
@@ -517,7 +549,7 @@ def h_rss(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     if ch.get("item_pattern"):
         keep_rx = re.compile(FUNDING_CALL_RX if ch["item_pattern"] == "funding-calls" else ch["item_pattern"], re.I)
     try:
-        raw = _request(ch["url"])
+        raw = _request(ch["url"], headers=_channel_headers(ch))
     except Exception as e:  # noqa: BLE001
         ctx["log"].append(f"{ch['id']}: fetch failed: {e}")
         return []
@@ -666,7 +698,7 @@ def h_web(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     if not _allowed(url, ch, prof, ctx):
         return []
     try:
-        raw = _request(url)
+        raw = _request(url, headers=_channel_headers(ch))
     except Exception as e:  # noqa: BLE001
         ctx["log"].append(f"{ch['id']}: fetch failed: {e}")
         return []
@@ -805,7 +837,7 @@ def h_page(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     if not _allowed(url, ch, prof, ctx):
         return []
     try:
-        page = _request(url).decode("utf-8", "replace")
+        page = _request(url, headers=_channel_headers(ch)).decode("utf-8", "replace")
     except Exception as e:  # noqa: BLE001
         ctx["log"].append(f"{ch['id']}: fetch failed: {e}")
         return []
@@ -1189,7 +1221,7 @@ def probe_blocked(ch: dict) -> str:
     """One honest request to a channel kept as a browser check-in, to see whether the block has
     lifted. It identifies as scan.py, like every other request, and never tries to pass a challenge."""
     try:
-        body = _request(ch["url"])
+        body = _request(ch["url"], headers=_channel_headers(ch))
     except BlockedError as e:
         return f"STILL BLOCKED ({e}). Keep the reminder"
     except urllib.error.HTTPError as e:
@@ -1488,3 +1520,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
