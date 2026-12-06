@@ -27,8 +27,9 @@ about 80 times per phase, so read only what this brief names.
    not batched again unless `docs.py changed` reports its file changed or the user asks. A new document that cannot be
    read still gets a reader, which records it *metadata* with the reason.
 3. Write `<folder>/state.json`: the wiki path, phase, start revision, documents, batch size, subagents at once (the
-   user's, or the agent's limit), the fixed vocabulary of planned slugs, cache paths and the next phase's instructions.
-   The orchestrator's cost per phase is roughly fixed, so a request that fits one reading phase can be one batch.
+   user's, or the agent's limit, per agent in `subagents_at_once_by_agent` when it differs by agent), the fixed
+   vocabulary of planned slugs, cache paths and the next phase's instructions. The orchestrator's cost per phase is
+   roughly fixed, so a request that fits one reading phase can be one batch.
 
 ## Every phase
 
@@ -36,8 +37,11 @@ about 80 times per phase, so read only what this brief names.
   `tools/integrator-brief.md` or `tools/validator-brief.md`), its assignment (documents or pages, start revision, cache
   paths, report file, slug vocabulary) and today's date. It writes its full report to `<folder>/reports/` and returns
   one line.
-- Run at most the state file's number of subagents at once, in waves. Wake only on a subagent's completion notice, or
-  wait with the longest timeout available, never with short repeated checks.
+- Run at most the state file's number of subagents at once, in waves. If the state has `subagents_at_once_by_agent`,
+  your number is the entry for your agent, which the loop names in `$LLM_WIKI_AGENT` (`codex` or `claude`, or without
+  the variable, the agent you are). `$LLM_WIKI_MAX_SUBAGENTS`, when set, is an upper bound on either number. Batch
+  scripts that size waves read the same values. Never rewrite the state's numbers to match your own. Wake only on a
+  subagent's completion notice, or wait with the longest timeout available, never with short repeated checks.
 - Hold only file lists, `git diff --stat` and one-line reports. Never read pages, briefs, diffs or check output
   yourself.
 - **Validation.** Reviewers (validator brief, role reviewer) take about 3 documents (reading) or one integrator group

@@ -6,6 +6,7 @@
   python3 continue_ingestion.py WIKI --agent codex --resume SESSION   # continue a session that stopped mid-phase
   python3 continue_ingestion.py WIKI --continue    # resume the loop's last session that did not commit its phase
   python3 continue_ingestion.py WIKI --stop        # end the loop after the current phase
+  python3 continue_ingestion.py WIKI --agent claude --max-subagents 2   # cap subagents per session
 
 Each run starts a fresh headless session (`codex exec`, `claude -p`) with the prompt "Continue ingestion" in WIKI. The
 wiki's schema makes every phase end with a commit, so a new commit means the phase finished and the next one starts.
@@ -37,6 +38,13 @@ worktree's own git directory keeps two loops from running in one wiki at once. W
 repository can each run a loop. The lock does not see interactive sessions: do not work in a wiki while its loop runs.
 
 The loop raises its open-file limit (a macOS terminal starts at 256) before starting the agent, which inherits it.
+
+Every session starts with LLM_WIKI_AGENT set to the agent (codex, claude or custom), so the session and the batch
+scripts it runs can tell which agent they run under, for example to pick the agent's entry in a batch state file's
+subagents_at_once_by_agent. --max-subagents N also sets LLM_WIKI_MAX_SUBAGENTS=N, an upper bound on subagents running
+at once in each session, and for Codex passes -c agents.max_concurrent_threads_per_session=N, a hard cap that Codex
+enforces (whether it counts the orchestrating thread itself is not documented, so allow a margin). Claude Code has no
+such setting and relies on the session honoring the variable. Give --max-subagents again with --continue or --resume.
 
 Raw output of every run goes to ~/.cache/llm-wiki/continue-ingestion/<wiki folder>/, with a summary in loop.log, which
 names each run's session as soon as it starts. After Ctrl-C the loop logs the session to pass to --resume.
@@ -156,16 +164,26 @@ def codex_bin():
     return os.environ.get("CODEX_BIN") or shutil.which("codex") or CODEX_APP
 
 
-def command(agent, wiki, session, prompt):
+def command(agent, wiki, session, prompt, max_subagents=None):
     if agent == "codex":
+        cap = ["-c", f"agents.max_concurrent_threads_per_session={max_subagents}"] if max_subagents else []
         if session:
             return [codex_bin(), "exec", "resume", "--json", "-c", 'approvals_reviewer="auto_review"',
-                    "-c", 'sandbox_mode="workspace-write"', session, prompt]
-        return [codex_bin(), "exec", "--json", "--cd", str(wiki), "--approve-for-me", prompt]
+                    "-c", 'sandbox_mode="workspace-write"', *cap, session, prompt]
+        return [codex_bin(), "exec", "--json", "--cd", str(wiki), "--approve-for-me", *cap, prompt]
     if agent == "claude":
         cmd = [os.environ.get("CLAUDE_BIN") or "claude", "-p", prompt, "--output-format", "json", "--permission-mode", "auto"]
         return cmd + (["--resume", session] if session else [])
     return os.environ["CONTINUE_INGESTION_CMD"].split() + [prompt]   # agent "custom": tests and other agents
+
+
+def session_env(agent, max_subagents=None):
+    """The environment of a session: the loop's own, plus the agent's name and the subagent cap."""
+    env = dict(os.environ, LLM_WIKI_AGENT=agent)
+    env.pop("LLM_WIKI_MAX_SUBAGENTS", None)
+    if max_subagents:
+        env["LLM_WIKI_MAX_SUBAGENTS"] = str(max_subagents)
+    return env
 
 
 def parse_output(agent, out):
@@ -289,12 +307,16 @@ def main(argv=None):
     ap.add_argument("--resume", metavar="SESSION", help="start by resuming this session (allowed on a dirty wiki)")
     ap.add_argument("--continue", dest="resume_last", action="store_true",
                     help="start by resuming the loop's last session that did not commit its phase (as --resume)")
+    ap.add_argument("--max-subagents", type=int, metavar="N",
+                    help="most subagents at once per session: sets LLM_WIKI_MAX_SUBAGENTS, and caps Codex's threads")
     ap.add_argument("--stop", action="store_true", help="ask a running loop to stop after its current phase")
     a = ap.parse_args(argv)
     if a.start and (a.resume or a.resume_last):
         ap.error("--start begins a new session and cannot be combined with --resume or --continue")
     if a.resume and a.resume_last:
         ap.error("--resume names the session and --continue finds it: give one")
+    if a.max_subagents is not None and a.max_subagents < 1:
+        ap.error("--max-subagents must be at least 1")
     wiki = a.wiki.expanduser().resolve()
     log_dir = (a.log_dir or Path.home() / ".cache/llm-wiki/continue-ingestion" / wiki.name).expanduser()
     stop_file = git_path(wiki, "--git-dir") / "continue-ingestion.stop"
@@ -340,19 +362,21 @@ def main(argv=None):
             before, start = git(wiki, "rev-parse", "HEAD"), time.time()
             runs += 1
             prompt, start_prompt = start_prompt or a.prompt, None
-            cmd = command(a.agent, wiki, session, prompt)
+            cmd = command(a.agent, wiki, session, prompt, a.max_subagents)
             current = session
             if a.agent == "claude" and not session:
                 current = str(uuid.uuid4())       # Claude Code prints its session id only at the end
                 cmd += ["--session-id", current]
-            log(f"run {runs}: {'resume ' + session if session else 'new session'} ({a.agent}, open-file limit {nofile})"
+            log(f"run {runs}: {'resume ' + session if session else 'new session'} ({a.agent}, open-file limit {nofile}"
+                + (f", max subagents {a.max_subagents})" if a.max_subagents else ")")
                 + (f", prompt {prompt!r}" if prompt != a.prompt else ""))
             if current:
                 log(f"session {current}")
             out_path = log_dir / f"{dt.datetime.now():%Y%m%d-%H%M%S}-run{runs}.out"
             with open(out_path, "w") as fh:
                 proc = subprocess.Popen(cmd, cwd=wiki, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, text=True, errors="replace")
+                                        stderr=subprocess.STDOUT, text=True, errors="replace",
+                                        env=session_env(a.agent, a.max_subagents))
                 for line in proc.stdout:
                     fh.write(line)
                     fh.flush()

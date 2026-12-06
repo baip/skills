@@ -154,6 +154,10 @@ Lint checks the line format, outcome, basis length and links.
   GPU.
   After a stop that leaves uncommitted work, such as exhausted credits, fix the cause and rerun with `--resume
   <session>`, which the stop message names, or with `--continue`, which finds that session in the loop's log.
+  Each session starts with `LLM_WIKI_AGENT` set to its agent, so it can pick its entry in the batch state's
+  `subagents_at_once_by_agent`. `--max-subagents N` sets `LLM_WIKI_MAX_SUBAGENTS=N`, an upper bound per session, and
+  for Codex also passes `-c agents.max_concurrent_threads_per_session=N`, a cap Codex enforces (allow a margin: it may
+  count the orchestrating thread). Claude Code has no such setting. Give it again with `--continue` or `--resume`.
   Subagents write their full reports to `<cache>/reports/` and return one line, which keeps the orchestrator's context
   small (measured 2026-11-02: one session through all phases reached 300k tokens per call, 2.7M tokens).
 - **A small orchestrator context** (AGENTS.md §8.2b). These rules hold for any agent; only the mechanics differ.

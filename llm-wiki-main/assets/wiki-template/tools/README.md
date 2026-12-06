@@ -144,6 +144,10 @@ items. A (page, cause) in the ledger is never queued again.
   GPU.
   After a stop that leaves uncommitted work, such as exhausted credits, fix the cause and rerun with `--resume
   <session>`, which the stop message names, or with `--continue`, which finds that session in the loop's log.
+  Each session starts with `LLM_WIKI_AGENT` set to its agent, so it can pick its entry in the batch state's
+  `subagents_at_once_by_agent`. `--max-subagents N` sets `LLM_WIKI_MAX_SUBAGENTS=N`, an upper bound per session, and
+  for Codex also passes `-c agents.max_concurrent_threads_per_session=N`, a cap Codex enforces (allow a margin: it may
+  count the orchestrating thread). Claude Code has no such setting. Give it again with `--continue` or `--resume`.
 - **A small orchestrator context** (AGENTS.md §8.2b). These rules hold for any agent, and only the mechanics differ.
   - Read file lists, `git diff --stat` and one-line reports, never whole pages, diffs or check output. Reviewers
     and a checks runner validate the phase (next item) and return one line each.

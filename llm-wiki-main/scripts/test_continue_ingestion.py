@@ -67,6 +67,7 @@ class Outputs(unittest.TestCase):
 FAKE = r'''#!/bin/sh
 # fake agent: the script in $PLAN lists one action per run (commit, limit, dirty, idle)
 n=$(cat "$STATE" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$STATE"; echo "$*" >> "$STATE.prompts"
+echo "${LLM_WIKI_AGENT:-}:${LLM_WIKI_MAX_SUBAGENTS:-}" >> "$STATE.env"
 act=$(sed -n "${n}p" "$PLAN")
 case "$act" in
   commit) echo $n > page$n.md; git add -A; git commit -qm "phase $n"; echo "committed";;
@@ -158,6 +159,7 @@ class Loop(unittest.TestCase):
             commits = int(subprocess.run(["git", "-C", str(wiki), "rev-list", "--count", "HEAD"],
                                          capture_output=True, text=True).stdout) - 1
             self.prompts = (aux / "state.prompts").read_text().splitlines()
+            self.envs = (aux / "state.env").read_text().splitlines()
             return commits, (aux / "log/loop.log").read_text()
 
     def test_commits_until_idle(self):
@@ -234,6 +236,39 @@ class Loop(unittest.TestCase):
     def test_start_with_resume_refused(self):
         with self.assertRaises(SystemExit):
             ci.main([".", "--start", "x", "--resume", "S1"])
+
+    def test_session_env_names_agent(self):
+        commits, log = self.run_plan(["commit", "idle"])
+        self.assertEqual(self.envs, ["custom:", "custom:"])
+        self.assertIn("(custom, open-file limit", log)
+
+    def test_max_subagents_reaches_session(self):
+        commits, log = self.run_plan(["commit", "idle"], "--max-subagents", "2")
+        self.assertEqual(self.envs, ["custom:2", "custom:2"])
+        self.assertIn(", max subagents 2)", log)
+        self.assertEqual(ci.RUN_LINE.match(log.splitlines()[0]).group(2), "custom")
+
+    def test_max_subagents_must_be_positive(self):
+        with self.assertRaises(SystemExit):
+            ci.main([".", "--max-subagents", "0"])
+
+    def test_codex_command_caps_threads(self):
+        cap = "agents.max_concurrent_threads_per_session=40"
+        self.assertIn(cap, ci.command("codex", Path("/w"), None, "p", 40))
+        resume = ci.command("codex", Path("/w"), "S1", "p", 40)
+        self.assertIn(cap, resume)
+        self.assertEqual(resume[-2:], ["S1", "p"])
+        self.assertFalse(any("max_concurrent" in x for x in ci.command("codex", Path("/w"), None, "p")))
+        self.assertFalse(any("max_concurrent" in x for x in ci.command("claude", Path("/w"), None, "p", 2)))
+
+    def test_session_env_drops_stale_cap(self):
+        os.environ["LLM_WIKI_MAX_SUBAGENTS"] = "9"
+        try:
+            env = ci.session_env("claude")
+        finally:
+            os.environ.pop("LLM_WIKI_MAX_SUBAGENTS")
+        self.assertEqual(env["LLM_WIKI_AGENT"], "claude")
+        self.assertNotIn("LLM_WIKI_MAX_SUBAGENTS", env)
 
     def test_max_phases(self):
         commits, log = self.run_plan(["commit"] * 5, "--max-phases", "3")
