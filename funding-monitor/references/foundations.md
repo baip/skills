@@ -35,16 +35,19 @@ Keep the list short and specific: five to ten foundations that fit, not every sc
 
 ## Sites that block scripts
 
-Some sites put a bot-protection service in front of every page: Cloudflare (Sloan, Beckman, science.org, some Keck news pages), Imperva Incapsula (acs.org, which answers with status 200 and a challenge page) and Akamai (sony.com, 3m.com). A person in a normal browser passes these without noticing, and a script does not.
+Some sites put a bot-protection service in front of every page: Cloudflare (Sloan, Beckman, Moore, science.org, some Keck news pages), Imperva Incapsula (acs.org, which answers with status 200 and a challenge page) and Akamai (sony.com, 3m.com). A person in a normal browser passes these without noticing, and a script does not.
+
+These blocks come and go. On 2026-12-05 www.beckman-foundation.org and www.moore.org (pages and sitemap) answered scripts with a Cloudflare challenge (HTTP 403, `cf-mitigated: challenge`). On 2026-12-06 scan.py's own request reached the Beckman and Sloan pages while a plain `curl` request to Beckman was still refused, and Moore still answered with a challenge. So treat every entry here as a snapshot, and re-check with `scan.py check --blocked`.
 
 scan.py identifies itself honestly and does not try to get past them: it does not pretend to be a browser, run a disguised headless browser, or solve challenges. It recognizes the challenge pages, reports the channel as "blocked by bot protection", lists it under "Blocked by bot protection: check these in your own browser" in the scan output, and retries it next run.
 
 The way to "check it like the user would" is to have the user's own browser do it:
 
-1. Make the channel a browser check-in: `means = "manual"`, `check_in_browser = true`, the program page as `url`, and `months` set to when its call usually opens, so the reminder appears only then.
+1. Make the channel a browser check-in: `means = "manual"`, `check_in_browser = true`, the program page as `url`, and `months` running from a month before its call usually opens through its deadline, so the reminder arrives with time to prepare.
 2. In a live session, if the agent has a browser tool that works in the user's own browser (for example Claude in Chrome, or the Claude desktop app's built-in browser), open each due check-in there and read the page, exactly as the user would. If the site shows a challenge or a CAPTCHA, stop and ask the user to complete it themselves. Never solve one.
 3. Without a browser tool, or in an unattended run, list the check-ins with their links in Coverage notes so the user can open them.
 4. Add the program's newsletter, if it has one, so announcements also arrive by email.
+5. Where the host agent can schedule, offer a reminder at the start of each check-in's months, a month before the call opens, and re-check the site now and then with `scan.py check --blocked`, restoring an automated route once it opens ("2a" in `references/setup.md`).
 
 ## Adding a foundation
 
@@ -67,10 +70,10 @@ Checked 2026-11-04 from a script, not a browser. **V** = the route loaded and ma
 | Simons Foundation | Collaborations, Investigators, fellows programs | `https://www.simonsfoundation.org/feed/` **V** | `https://www.simonsfoundation.org/sitemap.xml` **V** | `https://www.simonsfoundation.org/newsletter/` | Feed is dominated by Flatiron Institute science news |
 | Heising-Simons Foundation | 51 Pegasi b and Astronova fellowships, science events calls | `https://www.hsfoundation.org/feed/` **V** | `https://www.hsfoundation.org/sitemap_index.xml` (from robots.txt) | none found on the home page | Posts calls as "Now Accepting Applications" |
 | David and Lucile Packard Foundation | Packard Fellowships for Science and Engineering | `https://www.packard.org/feed/` **V**, rarely about calls | `https://www.packard.org/sitemap_index.xml` **V** | `https://www.packard.org/stay-connected/` **V** | See "Named programs" |
-| Gordon and Betty Moore Foundation | Experimental Physics Investigators, Emergent Phenomena in Quantum Systems | none (`/feed/` returns a web page) | `https://www.moore.org/sitemap/sitemap-index.xml` **V**, no lastmod dates and program pages use query strings | form on the home page | Moore Inventor Fellows ended: "In Spring 2025, we selected our tenth and final cohort" |
+| Gordon and Betty Moore Foundation | Experimental Physics Investigators, Emergent Phenomena in Quantum Systems | none (`/feed/` returns a web page) | `https://www.moore.org/sitemap/sitemap-index.xml` **V** on 2026-11-04 (no lastmod dates, program pages use query strings), **403** (Cloudflare challenge) on 2026-12-05 and 2026-12-06 | form on the home page | Browser check-in for its other calls, quarterly (template channel `foundation-moore`) until the sitemap opens again. Moore Inventor Fellows ended: "In Spring 2025, we selected our tenth and final cohort" |
 | W. M. Keck Foundation | Research program (limited submission) | `/feed/` **V** but empty | `https://www.wmkeck.org/sitemap_index.xml` **V** | none found | See "Named programs" |
 | Alfred P. Sloan Foundation | Sloan Research Fellowships, program grants | **403** | **403** | not checked | Browser check-in, see "Named programs" |
-| Arnold and Mabel Beckman Foundation | Beckman Young Investigators | **403** | **403** | page mentions updates by email, no link found | Browser check-in, see "Named programs" |
+| Arnold and Mabel Beckman Foundation | Beckman Young Investigators | **403** | **403** | page mentions updates by email, no link found | Browser check-in, see "Named programs". Challenge seen again 2026-12-05, intermittent on 2026-12-06 (see "Sites that block scripts") |
 | Kavli Foundation | Institutes and initiatives, rarely open calls | none | `https://www.kavlifoundation.org/sitemap.xml` **V** | not checked | Low value for open calls |
 
 Fields other than the physical sciences have their own foundations (for example Howard Hughes Medical Institute, Burroughs Wellcome Fund and Chan Zuckerberg Initiative in biomedicine). Find their routes at run time with "Adding a foundation" and record them here once checked.
@@ -87,7 +90,7 @@ Checked 2026-11-04 by fetching each page, except where marked **S** (secondary s
 | Beckman Young Investigators | Arnold and Mabel Beckman Foundation | Letter of intent with institutional endorsement, first four years of a tenure-track appointment | portal usually open June to August **U** | Browser check-in, May to August (Cloudflare) |
 | Welch Foundation research grants | The Welch Foundation | Texas institutions only | January 31 each year | Page watch (useful only in Texas) |
 | W. M. Keck Foundation research program | W. M. Keck Foundation | Limited submission, up to 3 per institution through the campus liaison | December 7, 2026 and June 7, 2027 (4:30 p.m. Pacific) | Sitemap of research pages and research news. Some news pages answer scripts with a Cloudflare challenge |
-| Moore Inventor Fellows | Gordon and Betty Moore Foundation | Ended after the 2025 cohort | none | none |
+| Moore Inventor Fellows | Gordon and Betty Moore Foundation | Ended after the 2025 cohort | none | none. The foundation's other calls continue: see its catalog row |
 | Blavatnik National Awards for Young Scientists | Blavatnik Family Foundation, run by the New York Academy of Sciences | Institutional nomination, one per category (Physical Sciences & Engineering, Chemical Sciences, Life Sciences), born in or after 1985. UMass Amherst is on the eligible list | nominations close December 2, 2026, 11:59 p.m. Pacific. Letters of support due December 16, 2026 | Sitemap of dates, guidelines and institutions pages |
 | Searle Scholars Program | Kinship Foundation | Participating institutions only ("University of Massachusetts" is listed, campus not stated), biomedical and related chemistry, first tenure-track appointment on or after May 1, 2025 for the last cycle | next cycle starts June 1, 2027 | Sitemap of cycle-dates and eligibility pages, monthly, with a 5-second delay (the site rate-limits) |
 | 3M Non-Tenured Faculty Award | 3M (company) | Invitation: nominated by 3M researchers **S** | none | none. Only through a 3M research contact. 3m.com answers scripts with an Akamai denial |

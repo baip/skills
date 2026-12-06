@@ -34,14 +34,17 @@ Examples
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import email.utils
 import hashlib
 import html
+import http.client
 import json
 import os
 import re
 import shutil
+import ssl
 import sys
 import time
 import urllib.error
@@ -171,7 +174,7 @@ def load_dotenv() -> None:
 # A blocked network should cost seconds, not minutes. Retries with back-off happen only once
 # something has succeeded in this run. A host that fails to connect is skipped for the rest of
 # the run, and after three different hosts fail with nothing reached, every request fails fast.
-_NET = {"any_success": False, "down_hosts": set()}
+_NET = {"any_success": False, "down_hosts": set(), "chain_completed": set()}
 
 
 # Some sites put a bot-protection service in front of their pages. scan.py identifies itself
@@ -198,7 +201,85 @@ def _blocked_by(body: bytes) -> str:
     return ""
 
 
-def _request(url: str, data: dict | None = None, headers: dict | None = None) -> bytes:
+# Some servers send their own certificate without the intermediate certificate that links it to a
+# trusted root. Browsers fill the gap from the certificate's "CA Issuers" address (Authority
+# Information Access, AIA), and Python does not, so verification fails with "unable to get local
+# issuer certificate". scan.py does what a browser does: it reads the server certificate once
+# without trusting it, downloads the intermediate from its CA Issuers address, and retries with
+# that intermediate added to the usual trust store. Partial chains are switched off for the retry,
+# so the connection still verifies only if the intermediate chains up to a root the system already
+# trusts. Nothing is sent to the server on the untrusted read. Verification is never turned off.
+_TLS_CTX: dict = {}  # host -> SSLContext with the fetched intermediate, or None when repair failed
+_CA_ISSUERS_OID = bytes.fromhex("06082b06010505073002")  # id-ad-caIssuers, 1.3.6.1.5.5.7.48.2
+
+
+def _missing_intermediate(e: BaseException) -> bool:
+    err = getattr(e, "reason", e)
+    return isinstance(err, ssl.SSLCertVerificationError) and getattr(err, "verify_code", 0) in (20, 21)
+
+
+def _peer_cert_der(host: str, port: int = 443) -> bytes:
+    """The server's own certificate, read through the HTTPS proxy when one is set."""
+    raw = ssl.create_default_context()
+    raw.check_hostname = False
+    raw.verify_mode = ssl.CERT_NONE  # only to read the certificate; no request is sent
+    proxy = urllib.request.getproxies().get("https")
+    if proxy and not urllib.request.proxy_bypass(host):
+        pu = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        conn = http.client.HTTPSConnection(pu.hostname, pu.port or 80, context=raw, timeout=TIMEOUT)
+        hdrs = {}
+        if pu.username:
+            cred = f"{urllib.parse.unquote(pu.username)}:{urllib.parse.unquote(pu.password or '')}"
+            hdrs["Proxy-Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+        conn.set_tunnel(host, port, headers=hdrs)
+    else:
+        conn = http.client.HTTPSConnection(host, port, context=raw, timeout=TIMEOUT)
+    try:
+        conn.connect()
+        return conn.sock.getpeercert(binary_form=True) or b""
+    finally:
+        conn.close()
+
+
+def _ca_issuer_urls(der: bytes) -> list[str]:
+    urls, i = [], 0
+    while (i := der.find(_CA_ISSUERS_OID, i)) >= 0:
+        j = i + len(_CA_ISSUERS_OID)
+        if der[j:j + 1] == b"\x86" and der[j + 1] < 0x80:  # uniformResourceIdentifier, short length
+            u = der[j + 2:j + 2 + der[j + 1]].decode("ascii", "replace")
+            if u.startswith(("http://", "https://")):
+                urls.append(u)
+        i = j
+    return urls
+
+
+def _complete_chain(host: str) -> bool:
+    _TLS_CTX[host] = None
+    try:
+        urls = _ca_issuer_urls(_peer_cert_der(host))
+        ctx = ssl.create_default_context()
+        ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)  # must reach a trusted root
+        added = 0
+        for u in urls[:2]:
+            req = urllib.request.Request(u, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                data = r.read(65537)
+            if len(data) > 65536:
+                continue
+            pem = data.decode("ascii", "replace") if b"-----BEGIN CERTIFICATE-----" in data else ssl.DER_cert_to_PEM_cert(data)
+            try:
+                ctx.load_verify_locations(cadata=pem)
+                added += 1
+            except ssl.SSLError:
+                continue  # not a single certificate (for example a PKCS#7 bundle)
+        if added:
+            _TLS_CTX[host] = ctx
+    except Exception:  # noqa: BLE001
+        pass
+    return _TLS_CTX[host] is not None
+
+
+def _request(url: str, data: dict | None = None, headers: dict | None = None, timeout: int = TIMEOUT) -> bytes:
     hdrs = {"User-Agent": UA}
     body = None
     if data is not None:
@@ -214,7 +295,7 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None) ->
     last = None
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            with urllib.request.urlopen(req, timeout=timeout, context=_TLS_CTX.get(host)) as r:
                 out = r.read()
             _NET["any_success"] = True
             who = _blocked_by(out)
@@ -237,6 +318,11 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None) ->
             last = e
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             last = e
+            if _missing_intermediate(e) and host not in _TLS_CTX:
+                _NET["any_success"] = True  # the server answered, so the network works
+                if _complete_chain(host):
+                    _NET["chain_completed"].add(host)
+                    continue  # retry at once with the completed chain
             if not _NET["any_success"]:
                 break  # nothing has worked yet: likely a blocked network, so do not wait
         if attempt < 2:
@@ -757,6 +843,67 @@ def h_page(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                  posted="", close=close, url=url, text=(note + " " + text)[:1500].strip(), evidence="page")]
 
 
+def _embedded_records(ch: dict, ctx: dict) -> list[dict] | None:
+    """Read the records a page embeds as a JavaScript data literal (`embedded_json` names the
+    variable), so a JavaScript-built table needs no browser. Returns None when the page or the
+    variable cannot be read, so the caller can fall back to rendering."""
+    var = ch.get("embedded_json")
+    if not var:
+        return None
+    url = ch["url"]
+    try:
+        page = _request(url, timeout=int(ch.get("timeout_s", 120))).decode("utf-8", "replace")
+    except Exception as e:  # noqa: BLE001
+        ctx["log"].append(f"{ch['id']}: page fetch for embedded data failed: {str(e)[:160]}")
+        return None
+    m = re.search(r"\b" + re.escape(var) + r"\s*=\s*(?=[\[{])", page)
+    if not m:
+        ctx["log"].append(f"{ch['id']}: embedded data '{var}' not found on the page. The layout may have changed")
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(page, m.end())
+    except ValueError as e:
+        ctx["log"].append(f"{ch['id']}: embedded data '{var}' could not be parsed ({str(e)[:80]})")
+        return None
+    rows = [r for r in (data if isinstance(data, list) else [data]) if isinstance(r, dict) and "$ref" not in r]
+    if not rows:
+        ctx["log"].append(f"{ch['id']}: embedded data '{var}' holds no records")
+        return None
+    f = {"number": "number", "title": "title", "desc": "desc", "posted": "posted", "due": "due",
+         "agency": "agency", "doc_type": "doc_type", **ch.get("fields", {})}
+    skip = ch.get("skip_if_true", [])
+    skip = [skip] if isinstance(skip, str) else skip
+    today = dt.date.today()
+    cutoff = today - dt.timedelta(days=ctx["since_days"])
+    out, seen, dropped = [], set(), 0
+    for r in rows:
+        key = str(r.get(f["number"]) or r.get(f["title"]) or "")
+        if not key or key in seen or any(r.get(k) is True for k in skip):
+            continue
+        seen.add(key)
+        posted = _parse_date(str(r.get(f["posted"]) or ""))
+        if posted and posted < cutoff:
+            dropped += 1
+            continue
+        due = str(r.get(f["due"]) or "")
+        link = url
+        if ch.get("link_template"):
+            try:
+                link = ch["link_template"].format(**{k: urllib.parse.quote(str(v), safe="") for k, v in r.items()
+                                                     if isinstance(v, (str, int))})
+            except (KeyError, IndexError, ValueError):
+                link = url
+        out.append(_rec(source=ch["id"], channel=ch["id"], uid=f"br:{ch['id']}:{key}", id=key,
+                        number=str(r.get(f["number"]) or ""), title=_clean(str(r.get(f["title"]) or "")),
+                        agency=str(r.get(f["agency"]) or ch.get("agency", "")), agency_code=ch.get("agency_code", ""),
+                        doc_type=str(r.get(f["doc_type"]) or ch.get("doc_type", "embedded record")),
+                        posted=posted.isoformat() if posted else "", close=f"Due: {due}" if due else "",
+                        url=link, text=_clean(str(r.get(f["desc"]) or ""))[:1500], evidence="page"))
+    ctx["log"].append(f"{ch['id']}: embedded data read without a browser, {len(seen)} records, "
+                      f"{len(out)} kept, {dropped} dropped by date")
+    return out
+
+
 def playwright_available() -> bool:
     try:
         import playwright.sync_api  # noqa: F401
@@ -770,8 +917,16 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     read table rows from the DOM (row_selector + columns, most robust), parse rows from the
     visible text (row_regex with named groups number, title, desc, due, posted, agency, link),
     or collect rendered links matching link_pattern.
-    Without Playwright the channel is reported as a manual check."""
+    With `embedded_json` set, the records the page embeds are read without a browser first, and
+    rendering is only the fallback. Without Playwright the channel is reported as a manual check."""
     url = ch["url"]
+    if ch.get("embedded_json"):
+        if not _allowed(url, ch, prof, ctx):
+            return []
+        got = _embedded_records(ch, ctx)
+        if got is not None:
+            return got
+        ctx["log"].append(f"{ch['id']}: falling back to rendering the page")
     if not playwright_available():
         ctx["log"].append(f"{ch['id']}: Playwright not installed, check manually: {url} "
                           "(pip install playwright, then python3 -m playwright install chromium)")
@@ -921,7 +1076,7 @@ def score(rec: dict, prof: dict) -> None:
 def channel_status(ch: dict) -> str:
     if not ch.get("enabled", True):
         return "disabled"
-    if ch.get("handler") == "browser" and not playwright_available():
+    if ch.get("handler") == "browser" and not ch.get("embedded_json") and not playwright_available():
         return "needs Playwright (falls back to manual)"
     env = ch.get("key_env")
     if env and not get_secret(env):
@@ -949,6 +1104,8 @@ def cmd_plan(prof: dict, args) -> int:
         means = MEANS_LABEL.get(ch.get("means", ""), ch.get("means", ""))
         if ch.get("check_in_browser"):
             means = MEANS_LABEL["browser-check"]
+        elif ch.get("handler") == "browser" and ch.get("embedded_json"):
+            means = "Web page check (data embedded in the page, browser rendering as fallback)"
         if ch.get("means") in ("email", "alert") and ch.get("senders"):
             means += f" from {', '.join(ch['senders'])}"
         print(f"| {ch.get('name', ch['id'])} | {ch.get('covers', '')} | {means} | {ch.get('frequency', 'each scan')} | {channel_status(ch)} |")
@@ -999,6 +1156,11 @@ def cmd_check(prof: dict, args) -> int:
         if not ch.get("enabled", True) and not args.channel:
             continue
         h = HANDLERS.get(ch.get("handler", ""))
+        if not h and ch.get("check_in_browser") and ch.get("url") and (args.blocked or args.channel):
+            print(f"- {ch['id']}: {probe_blocked(ch)}")
+            continue
+        if args.blocked:
+            continue
         if not h:
             print(f"- {ch['id']}: {MEANS_LABEL.get(ch.get('means'), ch.get('means'))}, nothing to test automatically")
             continue
@@ -1014,10 +1176,28 @@ def cmd_check(prof: dict, args) -> int:
         label = "OK" if items else ("FAILED" if bad else "REACHABLE, nothing new in the last 30 days")
         print(f"- {ch['id']}: {label} ({len(items)} items) {msgs}")
         failed += bad
+    for host in sorted(_NET["chain_completed"]):
+        print(f"note: {host} sent an incomplete certificate chain. The missing intermediate was fetched "
+              "from the certificate's CA Issuers address and verified against the system's trusted roots.")
     if failed and not _NET["any_success"]:
         print(f"\nWARNING: {NETWORK_HINT}")
         return 2
     return 0
+
+
+def probe_blocked(ch: dict) -> str:
+    """One honest request to a channel kept as a browser check-in, to see whether the block has
+    lifted. It identifies as scan.py, like every other request, and never tries to pass a challenge."""
+    try:
+        body = _request(ch["url"])
+    except BlockedError as e:
+        return f"STILL BLOCKED ({e}). Keep the reminder"
+    except urllib.error.HTTPError as e:
+        return f"STILL BLOCKED or unavailable (HTTP {e.code}). Keep the reminder"
+    except Exception as e:  # noqa: BLE001
+        return f"NOT REACHED ({str(e)[:120]}). Keep the reminder and try again later"
+    return (f"REACHABLE NOW ({len(body)} bytes, no challenge page). The block may have lifted: "
+            "restore an automated route (references/foundations.md, \"Adding a foundation\") and run check on it")
 
 
 # ------------------------------------------------------------------ scan
@@ -1215,6 +1395,9 @@ def cmd_scan(prof: dict, args) -> int:
                 ctx["log"].append(f"{cid}: page content changed since last run")
             state["page_fingerprints"][cid] = fp
 
+    for host in sorted(_NET["chain_completed"]):
+        ctx["log"].append(f"{host}: incomplete certificate chain completed from its CA Issuers address "
+                          "and verified against the system's trusted roots")
     network_down = bool(failed) and not items and not _NET["any_success"]
     ctx["failed_channels"] = failed
     ctx["blocked_channels"] = blocked
@@ -1273,6 +1456,8 @@ def main() -> int:
     sub.add_parser("credentials", help="report declared secrets and whether each resolves (never values)")
     pc = sub.add_parser("check")
     pc.add_argument("--channel", default=None, help="test one channel id, even if disabled")
+    pc.add_argument("--blocked", action="store_true",
+                    help="only re-test the browser check-ins (sites that blocked scripts) to see if they opened")
     ps = sub.add_parser("scan")
     ps.add_argument("--since-days", type=int, default=None)
     ps.add_argument("--state", type=Path, default=None)

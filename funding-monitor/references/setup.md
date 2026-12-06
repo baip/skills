@@ -47,6 +47,17 @@ python3 <skill-dir>/scripts/scan.py init --out <draft>
 
 Confirm the enabled set with the user.
 
+## 2a. Check every channel, and turn blocked sites into reminders
+
+Run `scan.py --profile <draft> check` once the channels are chosen, and again after adding any channel. Blocks are normal and often temporary, so handle them the same way on every agent (Claude Code, Codex, OpenCode, Copilot, Hermes, OpenClaw and others):
+
+1. **Try the allowed fixes first.** If the agent's sandbox or network settings block a host, ask the user to allowlist it there. scan.py itself completes a server's incomplete certificate chain from the certificate's CA Issuers address and still verifies it against the system's trusted roots, so a "certificate verify failed: unable to get local issuer certificate" error should not reach you; if it does, report the host. Prefer a data route that needs no browser: a feed, a sitemap, an API, or records the page embeds (`embedded_json`, see `references/channels.md`).
+2. **Never try to defeat a block.** If a site still answers with a bot-protection challenge (`blocked by bot protection`, or HTTP 403 with a challenge page), do not pretend to be a browser, run a disguised headless browser, solve a CAPTCHA, or route through an unblocking or scraping service. If the user's allowlist refuses the host, leave it at that and tell the user.
+3. **Make it a reminder that starts before the call opens.** Set the channel to `means = "manual"`, `check_in_browser = true` and `months` running from one month before the call's window opens through its deadline, so the user has time to prepare a letter of intent or an internal application. For example, Beckman Young Investigators is due May through August, so use `months = [4, 5, 6, 7, 8]` (April through August). For a limited submission, start a month before the campus's internal deadline, which often falls weeks before the sponsor's. scan.py then lists it only in those months. When the host agent can schedule (a scheduled task, a routine, a reminder, or cron on the user's machine), also offer one reminder at the start of the first of those months, with the program's link, so it reaches the user even if no scan runs that month. Put an event on the user's calendar only with their approval. With no scheduler, give the user the dates so they can set their own.
+4. **Re-check now and then.** Run `scan.py --profile <profile> check --blocked` every few months and when each reminder period starts. It sends one ordinary request per browser check-in and reports `STILL BLOCKED`, `NOT REACHED` or `REACHABLE NOW`. On `REACHABLE NOW`, propose restoring an automated route ("Adding a foundation" in `references/foundations.md`), run `check` on it, and drop the extra reminder once it works. One good response can be luck, so confirm on a second run before removing the reminder.
+
+Tell the user which channels became reminders and why, in the plan you show in step 4.
+
 ## 3. Keys and accounts
 
 Run `scan.py --profile <draft> plan`. For every channel whose status is "needs KEY", and for any alert channel the user wants, walk through the matching section of `references/api-keys.md`. Make keys optional: the skill works without any of them. Store each key with the host agent's own secret mechanism, following the contract under "Storing keys" in that file, and confirm with `scan.py credentials`. Recommend SAM.gov only when the profile has defense-relevant work or the user asks about DoD or DARPA.

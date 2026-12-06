@@ -15,7 +15,7 @@ Funding notices reach researchers through channels that overlap only partly: ass
 
 | File | Purpose |
 |---|---|
-| `scripts/scan.py` | Python 3.11+ (or 3.8+ with `tomli`), standard library only, except the optional Playwright package for `browser` channels. Subcommands `init`, `plan`, `check`, `credentials`, `scan`. Its `--help` lists the exit statuses. |
+| `scripts/scan.py` | Python 3.11+ (or 3.8+ with `tomli`), standard library only, except the optional Playwright package for `browser` channels. Subcommands `init`, `plan`, `check` (with `--blocked` to re-test sites that blocked scripts), `credentials`, `scan`. It completes servers' incomplete certificate chains and verifies them against the system's trusted roots. Its `--help` lists the exit statuses. |
 | `config/credentials.toml` | Host-neutral declaration of the optional secrets (name, purpose, where sent, how to obtain, accepted delivery forms). |
 | `config/profile.template.toml` | Template with the default channel catalog. Never edit it in place. |
 | `references/setup.md` | Setup interview: memory-drafted keywords, channel choice, keys, plan, save. |
@@ -61,7 +61,7 @@ This skill runs under any agent that can run shell commands. Its steps name capa
 
 ## Setup
 
-Follow `references/setup.md`. In short, draft keywords from memory and confirm them with the user before saving. Then choose channels (including institution, foundation and email channels), recommend the mailing lists the user should join with `references/email-lists.md`, walk through optional keys with `references/api-keys.md`, present the plan, and save the profile where the environment allows. Keywords drive everything downstream, so never skip the confirmation.
+Follow `references/setup.md`. In short, draft keywords from memory and confirm them with the user before saving. Then choose channels (including institution, foundation and email channels), recommend the mailing lists the user should join with `references/email-lists.md`, walk through optional keys with `references/api-keys.md`, present the plan, and save the profile where the environment allows. Keywords drive everything downstream, so never skip the confirmation. Check every channel before saving, and turn any site that stays blocked into a reminder that starts a month before the call opens and runs through its deadline ("2a" in `references/setup.md`).
 
 ## Plan
 
@@ -175,7 +175,7 @@ The script gathers and pre-sorts. The email sweep and judgment steps need an age
 - Spell out each acronym at its first use in a digest.
 - Never send email or create calendar invites with guests without explicit approval. Drafts stay unsent.
 - Secrets follow the contract in `config/credentials.toml` and "Storing keys" in `references/api-keys.md`: store them with the host's own secret mechanism, deliver them to whatever process runs scan.py (host, sandbox, or container) in one of the accepted forms, and verify with `scan.py credentials`. This applies on any host, including ones the reference does not name. Never put keys in profiles, presented files, memory, or chat when the host offers a secure entry path.
-- Never try to get past a bot-protection challenge: no pretending to be a browser, no disguised headless browsers, no solving CAPTCHAs. A blocked site is checked in the user's own browser or listed for the user (see "Sites that block scripts" in `references/foundations.md`).
+- Never try to get past a bot-protection challenge: no pretending to be a browser, no disguised headless browsers, no solving CAPTCHAs, no unblocking services. A blocked site is checked in the user's own browser or listed for the user (see "Sites that block scripts" in `references/foundations.md`). When it cannot be reached by allowed means (an allowlist entry, a completed certificate chain, a data route without a browser), make it a reminder from a month before the call opens through its deadline, scheduled with whatever the host agent offers, and re-check it now and then with `scan.py check --blocked`, because blocks are often temporary ("2a" in `references/setup.md`).
 - scan.py honors robots.txt unless the user's profile overrides it. Only the user makes that choice. Do not suggest overrides unprompted, and report overrides in Coverage notes.
 - Memory: if your agent has a memory tool, save only durable facts (profile location, confirmed core keywords, a decision to pursue or skip a named opportunity, a subscription change). Do not save digests. Tell the user in one line what was saved. Without a memory tool, the profile is the durable record, so propose profile edits instead.
 - When the user's interests change, propose the exact profile edit and apply it after they agree.

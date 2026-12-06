@@ -13,8 +13,8 @@ Prefer the most structured option the source offers, because structure gives dat
 5. **sitemap**: when a listing page needs JavaScript, check `/sitemap.xml` (or the `Sitemap:` line in robots.txt). Handler `sitemap` keeps URLs matching `loc_pattern` whose `lastmod` falls in the scan window and fetches each page for its title and deadline.
 6. **web**: scrape links from a page that lists opportunities. Handler `web` respects robots.txt, collects links whose URL or text matches `link_pattern`, and uses standalone dates on the page (such as weekly section headings) to drop links older than the scan window.
 7. **page**: one program page with no feed, listing or useful sitemap (common for company programs). Handler `page` reports the page the first time and whenever its text changes, quoting the new lines, which needs `--state`. Without state it reports the page only when it shows a deadline that has not passed.
-8. **browser**: the page needs JavaScript and has no sitemap or feed. Handler `browser` renders it with headless Chromium through the optional Playwright package (`pip install playwright`, then `python3 -m playwright install chromium`). Use `row_selector` and `columns` to read table rows from the rendered page (most robust, and it captures each row's link), `row_regex` with named groups when the content is not a table, or `link_pattern` to collect rendered links. Without Playwright the channel is listed as a manual check. Prefer options 2 to 6 when they work, because rendering is slower and breaks when the layout changes.
-9. **manual**: the page requires a login, the site blocks scripts with a bot-protection challenge, or its robots.txt disallows automated agents and the user has not chosen to override that. It appears in the plan and digest as a reminder to check by hand. Add `check_in_browser = true` when the site blocks scripts, so a live session opens it in the user's own browser (see "Sites that block scripts" in `references/foundations.md`), and `months` to show the reminder only when the call usually opens.
+8. **browser**: the page needs JavaScript and has no sitemap or feed. First look in the page source for the records themselves: many JavaScript tables are filled from a data literal in the page (`const rows = [ {...}, ... ]`). If so, set `embedded_json` to that variable's name and map its fields, and scan.py reads the records with a plain request, using the browser only if that fails (the DOE Exchange works this way). Otherwise handler `browser` renders it with headless Chromium through the optional Playwright package (`pip install playwright`, then `python3 -m playwright install chromium`). Use `row_selector` and `columns` to read table rows from the rendered page (most robust, and it captures each row's link), `row_regex` with named groups when the content is not a table, or `link_pattern` to collect rendered links. Without Playwright the channel is listed as a manual check. Prefer options 2 to 6 when they work, because rendering is slower and breaks when the layout changes.
+9. **manual**: the page requires a login, the site blocks scripts with a bot-protection challenge, or its robots.txt disallows automated agents and the user has not chosen to override that. It appears in the plan and digest as a reminder to check by hand. Add `check_in_browser = true` when the site blocks scripts, so a live session opens it in the user's own browser (see "Sites that block scripts" in `references/foundations.md`), and `months` to show the reminder from a month before the call usually opens through its deadline. Blocked channels follow "2a" in `references/setup.md`: a month-limited reminder, scheduled with the host agent where possible, and a re-check now and then with `check --blocked`.
 
 ## Test before saving
 
@@ -23,7 +23,8 @@ Prefer the most structured option the source offers, because structure gives dat
 3. Read the result:
    - `OK (n items)`: look at a few items in a quick scan to confirm the links are real opportunities, not navigation.
    - `REACHABLE, nothing new in the last 30 days`: the source answered but had nothing in the test window. Normal for quiet feeds and for page watches without state.
-   - `blocked by bot protection (...)`: the site answers scripts with a challenge page. scan.py does not try to get past it. Make the channel a browser check-in (`means = "manual"`, `check_in_browser = true`, `months`).
+   - `blocked by bot protection (...)`: the site answers scripts with a challenge page. scan.py does not try to get past it. Make the channel a browser check-in (`means = "manual"`, `check_in_browser = true`, `months`), as "2a" in `references/setup.md` describes. `check --blocked` later re-tests every browser check-in.
+   - `certificate verify failed`: scan.py already tried to complete an incomplete chain from the certificate's CA Issuers address (the check output says so when it worked). If it still fails, the certificate itself is wrong or expired. Never turn verification off. Report the host.
    - `page fetched but no matching links`: either adjust `link_pattern`, or the page is JavaScript-rendered (an HTML shell under about 10 KB is a strong sign). Then try a sitemap, then `browser`, then `manual`.
    - `robots.txt disallows`: tell the user and switch to `manual` unless they choose to override it. An override is the user's decision: set `ignore_robots = true` on that channel (or `[fetching] respect_robots = false` for the whole profile), keep the frequency weekly or slower, and mention that the site's terms of use may still restrict automated access.
    - dates on the page are deadlines rather than posting dates: set `use_section_dates = false`, otherwise current items are dropped as "old". Text printed after each matching link (deadline, amount, contact columns) is attached to that item, and scraped deadlines should be confirmed on the item's own page before they go in a digest.
@@ -71,9 +72,15 @@ title_suffix = "| Site Name"
 
 # manual only
 check_in_browser = true          # the site blocks scripts: open it in the user's own browser in a live session
-months = [7, 8, 9]               # show the reminder only in these months
+months = [6, 7, 8, 9]            # show the reminder only in these months: from a month before the call opens through its deadline
 
-# browser only (optional Playwright dependency). Prefer row_selector over row_regex.
+# browser only. Records embedded in the page are read without a browser when embedded_json is set.
+embedded_json = "dbFOAList"     # JavaScript variable the page assigns its records to
+fields = { number = "FoaNumber", title = "FoaTitle", posted = "CreatedDate", desc = "Description" }  # also due, agency, doc_type
+skip_if_true = ["Archived"]      # drop records where any of these fields is true
+link_template = "https://example.org/Details.aspx?Id={Id}"   # record fields fill the braces
+timeout_s = 180                  # for very large pages
+# Rendering (optional Playwright dependency), the fallback. Prefer row_selector over row_regex.
 row_selector = "[role=row]"      # CSS selector for table rows in the rendered page
 cell_selector = "td, [role=cell], [role=gridcell]"
 columns = ["title", "desc", "due", "category"]   # field name per cell; "" skips a cell

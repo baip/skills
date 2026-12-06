@@ -23,7 +23,8 @@ This skill names capabilities, not tools. Use whatever your agent calls them.
 | Memory | a memory tool or memory server | draft keywords from the user's faculty page or papers instead, and treat the profile as the only durable record |
 | Ask the user | the agent's prompt or question tool, or plain text | in an unattended run, follow "Unattended runs" |
 | Send a file | the agent's attachment or file-sending tool | give the file's full path |
-| Drive a browser | Playwright through scan.py for JavaScript pages, and a browser tool in the user's own browser for `check_in_browser` and blocked pages | the page becomes a manual reminder with its link |
+| Drive a browser | Playwright through scan.py for JavaScript pages that embed no readable data (`embedded_json` is tried first), and a browser tool in the user's own browser for `check_in_browser` and blocked pages | the page becomes a manual reminder with its link |
+| Schedule a reminder | the agent's scheduled tasks, routines or reminders, or cron on the user's machine | give the user the date each blocked channel's reminder should start, a month before its window opens, so they can set their own ("2a" in `references/setup.md`) |
 
 ## Telling a blocked network from a quiet week
 
@@ -159,4 +160,5 @@ A scheduled or non-interactive run (cron, `codex exec`, `opencode run`, a schedu
 - If `out/` itself cannot be written, put the whole digest in your final message instead, and say why.
 - If there is no email tool, list the email and alert channels as not checked. Do not try to connect one.
 - Do not change the profile, memory, subscriptions or keys. Put suggested changes in the digest for the user to approve.
+- You may run `scan.py --profile <profile> check --blocked` in the first month of a browser check-in's reminder period. Report a `REACHABLE NOW` channel in Coverage notes as a suggestion to restore it, and leave the profile as it is.
 - Never send email. Leave drafts only if the user asked for them.

@@ -406,7 +406,12 @@ covers = "DOE applied-office NOFOs, lab calls, notices of intent, RFIs, and team
 means = "browser"
 handler = "browser"
 url = "https://exchange.energy.gov/Default.aspx"
-row_regex = '^\t?(?P<number>[A-Z]{2,4}-[A-Z0-9-]{4,})\t(?P<title>[^\t\n]+)\t(?P<agency>[A-Z][A-Z0-9&/ ]{1,15})[ \t]*$'
+embedded_json = "dbFOAList"     # the page embeds its announcements as data, so no browser is needed
+fields = { number = "FoaNumber", title = "FoaTitle", posted = "CreatedDate", desc = "Description", agency = "OrganizationName", doc_type = "FOATypeName" }
+skip_if_true = ["Archived"]
+link_template = "https://exchange.energy.gov/FoaDetails.aspx?FoaId={FoaId}"
+timeout_s = 180                  # the page is about 25 MB
+row_regex = '^\t?(?P<number>[A-Z]{2,4}-[A-Z0-9-]{4,})\t(?P<title>[^\t\n]+)\t(?P<agency>[A-Z][A-Z0-9&/ ]{1,15})[ \t]*$'   # browser fallback
 agency_code = "DOE"
 doc_type = "Exchange announcement"
 frequency = "weekly"
@@ -517,7 +522,7 @@ tags = ["physical sciences", "space", "foundation"]
 
 # Named programs: foundations, societies and companies. Selection and eligibility notes are in
 # references/foundations.md. Sites that block scripts are browser check-ins (check_in_browser),
-# shown as reminders in the months their calls usually open.
+# shown as reminders from a month before their calls usually open through their deadlines.
 
 [[channel]]
 id = "program-keck"
@@ -616,7 +621,7 @@ means = "manual"
 check_in_browser = true
 url = "https://sloan.org/fellowships"
 agency = "Alfred P. Sloan Foundation"
-months = [7, 8, 9]
+months = [6, 7, 8, 9]            # from a month before nominations open
 frequency = "monthly"
 enabled = false
 tags = ["physical sciences", "chemistry", "computing", "foundation"]
@@ -629,10 +634,23 @@ means = "manual"
 check_in_browser = true
 url = "https://www.beckman-foundation.org/programs/beckman-young-investigator/"
 agency = "Arnold and Mabel Beckman Foundation"
-months = [5, 6, 7, 8]
+months = [4, 5, 6, 7, 8]         # due May through August, so start in April
 frequency = "monthly"
 enabled = false
 tags = ["chemistry", "biomedical", "physical sciences", "foundation"]
+
+[[channel]]
+id = "foundation-moore"
+name = "Gordon and Betty Moore Foundation (open calls)"
+covers = "Moore Foundation calls and new programs, for example in experimental physics and quantum materials. Moore Inventor Fellows ended after the 2025 cohort. The site blocks scripts, so check it in your own browser"
+means = "manual"
+check_in_browser = true
+url = "https://www.moore.org/"
+agency = "Gordon and Betty Moore Foundation"
+months = [1, 4, 7, 10]           # no fixed season, so a quarterly look
+frequency = "monthly"
+enabled = false
+tags = ["physical sciences", "foundation"]
 
 [[channel]]
 id = "program-sony-research-award"
@@ -642,7 +660,7 @@ means = "manual"
 check_in_browser = true
 url = "https://www.sony.com/en/SonyInfo/research-award-program/"
 agency = "Sony Group Corporation"
-months = [7, 8, 9]
+months = [6, 7, 8, 9]            # from a month before the call opens
 frequency = "monthly"
 enabled = false
 tags = ["computing", "industry"]
