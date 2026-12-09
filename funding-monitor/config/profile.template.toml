@@ -24,9 +24,12 @@ email_sweep = "each scan, through an email connector if one is available"
 
 [fetching]
 # scan.py honors robots.txt by default. Set false to ignore it for every channel, or set
-# ignore_robots = true on individual channels. This is the user's decision, never Claude's.
+# ignore_robots = true on individual channels. This is the user's decision, never the agent's.
 # Overrides are logged in each digest. Check the site's terms of use before overriding.
 respect_robots = true
+# A failed channel is retried on every run. After this many failed scans in a row (state file
+# needed), the scan lists it in failing_channels so the user can look at it.
+alert_after_failed_scans = 3
 
 # Separate Grants.gov / Simpler queries. One term per query works better than OR strings.
 [queries]

@@ -161,4 +161,6 @@ A scheduled or non-interactive run (cron, `codex exec`, `opencode run`, a schedu
 - If there is no email tool, list the email and alert channels as not checked. Do not try to connect one.
 - Do not change the profile, memory, subscriptions or keys. Put suggested changes in the digest for the user to approve.
 - You may run `scan.py --profile <profile> check --blocked` in the first month of a browser check-in's reminder period. Report a `REACHABLE NOW` channel in Coverage notes as a suggestion to restore it, and leave the profile as it is.
+- Put due browser check-ins (`manual_reminders` with `check_in_browser`) and every channel in `refused_channels` first in the digest, under "Check in your own browser", each with its link, so the user sees them with or before the results. If the run's results are delivered as a message, send these reminders in the same message or just before it.
+- For a channel in `refused_channels` or `failing_channels`, suggest the fix in Coverage notes (a browser check-in for a refusal, a look in the user's own browser for repeated failures) and leave the profile as it is.
 - Never send email. Leave drafts only if the user asked for them.

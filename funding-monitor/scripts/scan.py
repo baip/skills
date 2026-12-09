@@ -172,9 +172,14 @@ def load_dotenv() -> None:
 
 # ------------------------------------------------------------------ http helpers
 # A blocked network should cost seconds, not minutes. Retries with back-off happen only once
-# something has succeeded in this run. A host that fails to connect is skipped for the rest of
-# the run, and after three different hosts fail with nothing reached, every request fails fast.
-_NET = {"any_success": False, "down_hosts": set(), "chain_completed": set()}
+# something has succeeded in this run. A host is skipped for the rest of the run only after all
+# three tries of a request to it fail (a failed robots.txt request never counts), and after three
+# different hosts fail with nothing reached, every request fails fast. A host that this agent's own
+# network refuses (its proxy answers the tunnel request with 403, for example) is recorded apart,
+# because the site itself may be up: the user can still check it in their own browser.
+_NET = {"any_success": False, "down_hosts": set(), "refused_hosts": {}, "chain_completed": set()}
+_REFUSAL_RX = re.compile(r"Tunnel connection failed: (403|405|407|451)\b")
+REFUSED_NOTE = "refused by this agent's network"
 
 
 # Some sites put a bot-protection service in front of their pages. scan.py identifies itself
@@ -190,6 +195,19 @@ _BLOCK_MARKERS = [
 
 class BlockedError(urllib.error.URLError):
     """The site answered with a bot-protection page instead of the content."""
+
+
+class NetworkRefusedError(urllib.error.URLError):
+    """The agent's own network (usually its outbound proxy) refused to connect to the host.
+    The site may be up and reachable from the user's own browser."""
+
+
+def _refusal(host: str, e: BaseException | None = None) -> NetworkRefusedError:
+    m = _REFUSAL_RX.search(str(getattr(e, "reason", e))) if e is not None else None
+    if m:
+        _NET["refused_hosts"][host] = m.group(1)
+    code = f" (proxy answered {_NET['refused_hosts'][host]})" if _NET["refused_hosts"].get(host) else ""
+    return NetworkRefusedError(f"{host} {REFUSED_NOTE}{code}. The site may be up: check it in your own browser")
 
 
 # Optional per-channel request headers, OFF by default. A channel may set `headers = "browser-navigation"`
@@ -311,7 +329,8 @@ def _complete_chain(host: str) -> bool:
     return _TLS_CTX[host] is not None
 
 
-def _request(url: str, data: dict | None = None, headers: dict | None = None, timeout: int = TIMEOUT) -> bytes:
+def _request(url: str, data: dict | None = None, headers: dict | None = None, timeout: int = TIMEOUT,
+             mark_down: bool = True) -> bytes:
     hdrs = {"User-Agent": UA}
     body = None
     if data is not None:
@@ -319,13 +338,17 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
         hdrs["Content-Type"] = "application/json"
     hdrs.update(headers or {})
     host = urllib.parse.urlsplit(url).netloc
+    if host in _NET["refused_hosts"]:
+        raise _refusal(host)
     if host in _NET["down_hosts"]:
         raise urllib.error.URLError(f"{host} could not be reached earlier in this run")
     if not _NET["any_success"] and len(_NET["down_hosts"]) >= 3:
         raise urllib.error.URLError("network unreachable: no host could be reached in this run")
     req = urllib.request.Request(url, data=body, headers=hdrs, method="POST" if body else "GET")
     last = None
+    tries = 0
     for attempt in range(3):
+        tries += 1
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=_TLS_CTX.get(host)) as r:
                 out = r.read()
@@ -350,6 +373,9 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
             last = e
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             last = e
+            if _REFUSAL_RX.search(str(getattr(e, "reason", e))):
+                # A policy answer from the agent's own network, not a transient failure: no retry.
+                raise _refusal(host, e) from e
             if _missing_intermediate(e) and host not in _TLS_CTX:
                 _NET["any_success"] = True  # the server answered, so the network works
                 if _complete_chain(host):
@@ -359,7 +385,9 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
                 break  # nothing has worked yet: likely a blocked network, so do not wait
         if attempt < 2:
             time.sleep(2 * (attempt + 1))
-    if not isinstance(last, urllib.error.HTTPError):
+    # Mark a host down only after all three tries failed, and never because of a side request
+    # such as robots.txt, so one failed request does not take a site offline for the run.
+    if mark_down and tries >= 3 and not isinstance(last, urllib.error.HTTPError):
         _NET["down_hosts"].add(host)
     raise last  # type: ignore[misc]
 
@@ -648,7 +676,7 @@ def _robots_ok(url: str, log: list, cid: str) -> bool:
     with web application firewalls) as 'disallow everything' and ignores wildcards."""
     p = urllib.parse.urlparse(url)
     try:
-        txt = _request(f"{p.scheme}://{p.netloc}/robots.txt").decode("utf-8", "replace")
+        txt = _request(f"{p.scheme}://{p.netloc}/robots.txt", mark_down=False).decode("utf-8", "replace")
     except Exception:  # noqa: BLE001
         return True  # no readable robots.txt
     rules, active, saw_agent, active_group_open = [], False, False, False
@@ -1278,6 +1306,25 @@ def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -
         for ch in ctx["blocked_channels"]:
             lines.append(f"- {ch.get('name', ch['id'])}: {ch.get('url', '')}")
         lines.append("")
+    if ctx.get("refused_channels"):
+        lines += ["## Refused by this agent's network: check these in your own browser", "",
+                  "The agent's own network (usually its outbound proxy) would not connect to these sites. "
+                  "They may be up for you. If this keeps happening, make the channel a browser check-in "
+                  "(references/foundations.md, \"Sites this agent's network cannot reach\").", ""]
+        for ch in ctx["refused_channels"]:
+            lines.append(f"- {ch.get('name', ch['id'])}: {ch.get('url', '')}")
+        lines.append("")
+    if ctx.get("failing_channels"):
+        lines += ["## Channels failing several scans in a row", "",
+                  "These are still retried every run. Open each in your own browser: if it is down for you "
+                  "too, leave it; if it works for you, see the advice for its kind of failure.", ""]
+        advice = {"refused": "this agent's network refuses the site: consider a browser check-in",
+                  "blocked": "bot protection: consider a browser check-in",
+                  "error": "the site did not answer or returned an error"}
+        for f in ctx["failing_channels"]:
+            lines.append(f"- {f['name']}: {f['count']} scans in a row since {f['since']} "
+                         f"({advice.get(f['kind'], f['kind'])}). {f['url']}")
+        lines.append("")
     if manual:
         lines += ["## Channels for the email sweep or manual check", ""]
         for ch in manual:
@@ -1357,7 +1404,8 @@ def cmd_scan(prof: dict, args) -> int:
     state = load_state(args.state)
     ctx["state"], ctx["stateful"] = state, bool(args.state)
     items, manual = [], []
-    failed, blocked = [], []
+    failed, blocked, refused = [], [], []
+    today = dt.date.today().isoformat()
     for ch in prof["channel"]:
         if not ch.get("enabled", True):
             continue
@@ -1385,12 +1433,25 @@ def cmd_scan(prof: dict, args) -> int:
         got = h(ch, prof, ctx)
         ctx["since_days"] = args.since_days
         items += got
-        if any("blocked by bot protection" in m for m in ctx["log"][n0:]):
+        new_log = ctx["log"][n0:]
+        kind = "error"
+        if any("blocked by bot protection" in m for m in new_log):
             blocked.append(ch)
-        if channel_failed(got, ctx["log"][n0:]):
+            kind = "blocked"
+        if any(REFUSED_NOTE in m for m in new_log):
+            refused.append(ch)
+            kind = "refused"
+        if channel_failed(got, new_log):
             failed.append(ch["id"])  # not marked as run, so it is retried next time
+            # Count failed scans in a row, so a channel that keeps failing is raised with the user
+            # while it is still retried every run.
+            f = state.setdefault("failures", {}).get(ch["id"]) or {"count": 0, "since": today}
+            f.update(count=f["count"] + 1, last=today, kind=kind,
+                     error=next((m for m in reversed(new_log) if _FAIL_RX.search(m)), "")[:300])
+            state["failures"][ch["id"]] = f
         else:
-            state.setdefault("last_run", {})[ch["id"]] = dt.date.today().isoformat()
+            state.setdefault("last_run", {})[ch["id"]] = today
+            state.get("failures", {}).pop(ch["id"], None)
 
     deduped = dedupe(items)
     items = deduped
@@ -1430,10 +1491,20 @@ def cmd_scan(prof: dict, args) -> int:
     for host in sorted(_NET["chain_completed"]):
         ctx["log"].append(f"{host}: incomplete certificate chain completed from its CA Issuers address "
                           "and verified against the system's trusted roots")
-    network_down = bool(failed) and not items and not _NET["any_success"]
+    # A proxy that refuses a host has answered, so the agent has a network: not "network down".
+    network_down = bool(failed) and not items and not _NET["any_success"] and not _NET["refused_hosts"]
     ctx["failed_channels"] = failed
     ctx["blocked_channels"] = blocked
+    ctx["refused_channels"] = refused
     ctx["network_down"] = network_down
+    threshold = int(prof.get("fetching", {}).get("alert_after_failed_scans", 3))
+    by_id = {c["id"]: c for c in prof["channel"]}
+    failing = [dict(id=cid, name=by_id.get(cid, {}).get("name", cid), url=by_id.get(cid, {}).get("url", ""), **f)
+               for cid, f in sorted(state.get("failures", {}).items())
+               if cid in failed and f["count"] >= threshold] if args.state else []
+    ctx["failing_channels"] = failing
+    for f in failing:
+        ctx["log"].append(f"{f['id']}: failed {f['count']} scans in a row (since {f['since']}, {f['kind']})")
     if failed:
         ctx["log"].append(f"failed channels (retried next run): {', '.join(failed)}")
     if network_down:
@@ -1458,6 +1529,8 @@ def cmd_scan(prof: dict, args) -> int:
     counts = {b: sum(r["bucket"] == b for r in items) for b in ("strong", "possible", "low", "filtered")}
     print(json.dumps({"out_dir": str(args.out_dir),
                       "blocked_channels": [c["id"] for c in blocked],
+                      "refused_channels": [{"id": c["id"], "url": c.get("url", "")} for c in refused],
+                      "failing_channels": failing,
                       "manual_reminders": [{"id": c["id"], "url": c.get("url", ""),
                                             "check_in_browser": bool(c.get("check_in_browser"))}
                                            for c in manual if c.get("means") == "manual"],

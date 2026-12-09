@@ -44,10 +44,21 @@ By default scan.py identifies itself honestly and does not try to get past them 
 The way to "check it like the user would" is to have the user's own browser do it:
 
 1. Make the channel a browser check-in: `means = "manual"`, `check_in_browser = true`, the program page as `url`, and `months` running from a month before its call usually opens through its deadline, so the reminder arrives with time to prepare.
-2. In a live session, if the agent has a browser tool that works in the user's own browser (for example Claude in Chrome, or the Claude desktop app's built-in browser), open each due check-in there and read the page, exactly as the user would. If the site shows a challenge or a CAPTCHA, stop and ask the user to complete it themselves. Never solve one.
+2. In a live session, if the agent has a browser tool that works in the user's own browser (a browser extension or browser-automation tool attached to the user's browser, for example Claude in Chrome), open each due check-in there and read the page, exactly as the user would. If the site shows a challenge or a CAPTCHA, stop and ask the user to complete it themselves. Never solve one.
 3. Without a browser tool, or in an unattended run, list the check-ins with their links in Coverage notes so the user can open them.
 4. Add the program's newsletter, if it has one, so announcements also arrive by email.
 5. Where the host agent can schedule, offer a reminder at the start of each check-in's months, a month before the call opens, and re-check the site now and then with `scan.py check --blocked`, restoring an automated route once it opens ("2a" in `references/setup.md`).
+
+## Sites this agent's network cannot reach
+
+Some agents run behind a network that only lets them reach approved sites, usually through an outbound proxy. When that network refuses a host, scan.py reports `refused by this agent's network`, lists the channel in `refused_channels`, and does not retry it in that run, because the refusal is a policy answer, not a passing fault. The site itself may be up. This is different from a site that is down (a timeout or a connection reset that the user's own browser also gets) and from bot protection (the site answers with a challenge page).
+
+1. Confirm it is the agent's network. A refusal from the proxy is clear evidence. For a timeout or connection reset, ask the user to open the page in their own browser: if it fails there too, the site is down, and scan.py keeps retrying it every run.
+2. During Setup or a live run, offer the user to make the channel a browser check-in, as under "Sites that block scripts", and change the profile only on their yes. In that profile, disable the scripted channel for the site, since it cannot succeed from this network. Another agent with a different network can keep the scripted channel.
+3. If the agent has a browser tool that works in the user's own browser, it may check the page on every run instead of only in the channel's `months` (leave `months` out). Record what the page showed, such as the application window, in the agent's own notes or memory, and report only changes.
+4. In an unattended run, do not change the profile. Put the refused channel's link first in the digest under "Check in your own browser", with or before the results, and suggest the switch in Coverage notes. With `months` set, a check-in reminder appears only in those months, so the reminders stay useful rather than weekly noise.
+
+scan.py also counts failed scans in a row for each channel in the state file. After `[fetching].alert_after_failed_scans` (default 3) it lists the channel in `failing_channels` and in the scan output, while still retrying it every run, so a site that is down for a week comes back on its own.
 
 ## Adding a foundation
 
