@@ -67,7 +67,7 @@ class Outputs(unittest.TestCase):
 FAKE = r'''#!/bin/sh
 # fake agent: the script in $PLAN lists one action per run (commit, limit, dirty, idle)
 n=$(cat "$STATE" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$STATE"; echo "$*" >> "$STATE.prompts"
-echo "${LLM_WIKI_AGENT:-}:${LLM_WIKI_MAX_SUBAGENTS:-}:${LLM_WIKI_WAIT_IN_SESSION:-}" >> "$STATE.env"
+echo "${LLM_WIKI_AGENT:-}:${LLM_WIKI_MAX_SUBAGENTS:-}:${LLM_WIKI_WAIT_IN_SESSION:-}:${LLM_WIKI_REFRESH_SEARCH:-}" >> "$STATE.env"
 act=$(sed -n "${n}p" "$PLAN")
 case "$act" in
   commit) echo $n > page$n.md; git add -A; git commit -qm "phase $n"; echo "committed";;
@@ -273,12 +273,12 @@ class Loop(unittest.TestCase):
 
     def test_session_env_names_agent(self):
         commits, log = self.run_plan(["commit", "idle"])
-        self.assertEqual(self.envs, ["custom::", "custom::"])
+        self.assertEqual(self.envs, ["custom:::", "custom:::"])
         self.assertIn("(custom, account n/a, open-file limit", log)
 
     def test_max_subagents_reaches_session(self):
         commits, log = self.run_plan(["commit", "idle"], "--max-subagents", "2")
-        self.assertEqual(self.envs, ["custom:2:", "custom:2:"])
+        self.assertEqual(self.envs, ["custom:2::", "custom:2::"])
         self.assertIn(", max subagents 2)", log)
         self.assertEqual(ci.RUN_LINE.match(log.splitlines()[0]).group(2), "custom")
 
@@ -306,8 +306,23 @@ class Loop(unittest.TestCase):
 
     def test_wait_in_session_reaches_session(self):
         commits, log = self.run_plan(["commit", "idle"], "--wait-in-session")
-        self.assertEqual(self.envs, ["custom::1", "custom::1"])
+        self.assertEqual(self.envs, ["custom::1:", "custom::1:"])
         self.assertIn(", waits in session)", log)
+
+    def test_refresh_search_index_reaches_session(self):
+        commits, log = self.run_plan(["commit", "idle"], "--refresh-search-index")
+        self.assertEqual(self.envs, ["custom:::1", "custom:::1"])
+        self.assertIn(", refreshes search index)", log)
+
+    def test_session_env_drops_stale_switches(self):
+        os.environ.update(LLM_WIKI_WAIT_IN_SESSION="1", LLM_WIKI_REFRESH_SEARCH="1")
+        try:
+            env = ci.session_env("codex")
+        finally:
+            for k in ("LLM_WIKI_WAIT_IN_SESSION", "LLM_WIKI_REFRESH_SEARCH"):
+                os.environ.pop(k)
+        self.assertNotIn("LLM_WIKI_WAIT_IN_SESSION", env)
+        self.assertNotIn("LLM_WIKI_REFRESH_SEARCH", env)
 
     def test_session_hands_limit_to_loop(self):
         # a session that ends its turn at a usage limit, work in place, is waited on and resumed like any limit

@@ -148,10 +148,13 @@ Lint checks the line format, outcome, basis length and links.
   A Claude Code session still open is never selected, but an open Codex window idle that long is, so close it first.
   To begin a new batch the same way, add `--start "Ingest the Zotero collection <name>"`: only the first session gets
   that request, and every later one gets "Continue ingestion".
-  Add `--after-phase "qmd embed && qmd cleanup"` where qmd is set up: it runs after each committed phase, outside the
-  agent's sandbox, which blocks the GPU that embedding needs. `qmd cleanup` then drops what no longer belongs to any
-  page (embeddings of old page versions, records of deleted pages) and compacts the index, in seconds and without the
-  GPU.
+  The qmd index is refreshed before queries, not during ingestion: readers and integrators search with
+  `tools/search.py`, which reads the pages themselves, and `qmd cleanup` ends with a VACUUM that rewrites the whole
+  index (871 MB in the zotero wiki in December 2026, where refreshing it in every phase wrote 34 GB in 33 minutes while
+  40 readers ran and left other apps unresponsive). `--refresh-search-index` sets `LLM_WIKI_REFRESH_SEARCH=1`, which
+  has each phase's checks runner refresh it, and `--after-phase "qmd embed"` embeds outside the agent's sandbox, which
+  blocks the GPU. Join commands in `--after-phase` with `&&`, not `&`: a single `&` runs the first one in the
+  background, into the next phase.
   After a stop that leaves uncommitted work, such as exhausted credits, fix the cause and rerun with `--resume
   <session>`, which the stop message names, or with `--continue`, which finds that session in the loop's log.
   Each session starts with `LLM_WIKI_AGENT` set to its agent, so it can pick its entry in the batch state's
@@ -251,8 +254,10 @@ use `tools/search.py`.
   qmd embed
   ```
 
-- **Before each query session**: `qmd update && qmd embed && qmd cleanup`, which re-index and re-embed only pages that
-  changed.
+- **Before each query session**: `qmd update && qmd embed`, which re-index and re-embed only pages that changed (the
+  first run after an ingestion batch embeds all its new pages). **Now and then**, for example weekly: `qmd cleanup`,
+  which drops what no longer belongs to any page (old page versions, deleted pages) and ends with a VACUUM that
+  rewrites the whole index.
 - **Query**: write the structured form yourself rather than pasting the question:
   `qmd query $'intent: <what to find, and what to avoid>\nlex: <exact terms, abbreviations, names>\nvec: <the idea in
   the wiki's own wording>'`. Use `qmd search "<exact words>"` for names and rare terms. Useful options: `-n 10`,
@@ -416,7 +421,7 @@ Use `year: undated` only when no publication date can be verified. Explain the m
 ### Query search mechanics (AGENTS.md §8.3)
 
 Find pages by search. Where qmd is set up (`.qmd` at the wiki root; tools/README.md), refresh it with `qmd update && qmd
-embed && qmd cleanup`, then use `qmd query` with `intent:`, `lex:` and `vec:` lines you write yourself, and `qmd search`
+embed` (`qmd cleanup` only now and then), then use `qmd query` with `intent:`, `lex:` and `vec:` lines you write yourself, and `qmd search`
 for exact names. Otherwise use `tools/search.py` (try several phrasings, synonyms and abbreviations; narrow with
 `--type` or `--collection`).
 

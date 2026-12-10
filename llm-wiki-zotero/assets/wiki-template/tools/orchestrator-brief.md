@@ -45,13 +45,15 @@ about 80 times per phase, so read only what this brief names.
 - Hold only file lists, `git diff --stat` and one-line reports. Never read pages, briefs, diffs or check output
   yourself.
 - **Validation.** Reviewers (validator brief, role reviewer) take about 3 papers (reading) or one integrator group
-  (integration) each, and may start as soon as their files exist. Then one checks runner (same brief) runs `catalog.py
-  --apply`, `review.py since <start revision> --queue`, `wikilint.py --since <start revision>`, `test_tools.py` when
-  tools changed, and, where qmd is set up, `qmd update && qmd embed && qmd cleanup` (an embedding failure inside a
-  sandbox is a reported limit, not an error to repair). Failures go to a fresh subagent with only the failing items,
-  until none remain. Open review items go first to one screener (validator brief, role screener), then the items it
-  leaves open to resolvers (same brief), one cause and about 10 pages each, in waves. After a wave that corrected pages,
-  the checks runner runs `review.py since` again, until it queues nothing new.
+  (integration) each, and may start as soon as their files exist. Then one checks runner (same brief) runs
+  `catalog.py --apply`, `review.py since <start revision> --queue`, `wikilint.py --since <start revision>`,
+  `test_tools.py` when tools changed, and, only if `$LLM_WIKI_REFRESH_SEARCH` is `1` and qmd is set up, `qmd update
+  && qmd embed && qmd cleanup` (an embedding failure inside a sandbox is a reported limit, not an error to repair).
+  Otherwise leave the search index alone: it is refreshed before queries, and `qmd cleanup` rewrites the whole index.
+  Failures go to a fresh subagent with only the failing items, until none remain. Open review items go first to one
+  screener (validator brief, role screener), then the items it leaves open to resolvers (same brief), one cause and
+  about 10 pages each, in waves. After a wave that corrected pages, the checks runner runs `review.py since` again,
+  until it queues nothing new.
 - **Commit.** Every phase ends with a commit, also one that changed nothing in the wiki: its log entry says so. Append
   one log entry without reading the log (`## [YYYY-MM-DD] ingest | <subject>` and 2–10 bullets, §10), stage the phase's
   paths by name (never `git add -A`) and commit with the entry's subject. Update the state file with a self-contained

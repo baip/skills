@@ -57,10 +57,10 @@ example:
     python3 -I tools/wikilint.py --since <start revision> > <cache>/checks/lint.txt 2>&1; tail -n 3 <cache>/checks/lint.txt
 
 Run the checks your assignment lists: `catalog.py --apply`, `review.py since <start revision> --queue` (report the
-count of open items), `wikilint.py --since <start revision>`, `test_tools.py` when tools changed, and the search index
-refresh where qmd is set up. Wait for a long command with the longest timeout your agent allows, never with short
-repeated checks. On a failure, list the failing pages, items or tests (`grep -m 20`) in your report and do not fix
-pages yourself: the orchestrator gives each failure to a fresh subagent with only the failing items.
+count of open items), `wikilint.py --since <start revision>`, `test_tools.py` when tools changed, and the search
+index refresh only if your assignment lists it. Wait for a long command with the longest timeout your agent allows,
+never with short repeated checks. On a failure, list the failing pages, items or tests (`grep -m 20`) in your report
+and do not fix pages yourself: the orchestrator gives each failure to a fresh subagent with only the failing items.
 
 ## Final report
 

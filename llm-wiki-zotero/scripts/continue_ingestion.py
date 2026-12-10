@@ -8,6 +8,7 @@
   python3 continue_ingestion.py WIKI --stop        # end the loop after the current phase
   python3 continue_ingestion.py WIKI --agent claude --max-subagents 2   # cap subagents per session
   python3 continue_ingestion.py WIKI --wait-in-session    # let a session wait out a usage limit itself
+  python3 continue_ingestion.py WIKI --refresh-search-index   # let each phase's checks refresh the qmd index
 
 Each run starts a fresh headless session (`codex exec`, `claude -p`) with the prompt "Continue ingestion" in WIKI. The
 wiki's schema makes every phase end with a commit, so a new commit means the phase finished and the next one starts.
@@ -52,6 +53,13 @@ ends its turn with the work in place and a final line such as "Usage limit: rese
 loop waits and resumes it, perhaps after you restarted the loop under another account. A session that waited itself
 would keep waiting for a reset that a new account does not have. --wait-in-session sets LLM_WIKI_WAIT_IN_SESSION=1,
 which the orchestrator brief reads as permission to wait inside the session instead.
+
+The qmd search index is refreshed before queries, not during ingestion: readers and integrators search with
+tools/search.py, which reads the pages themselves, and `qmd cleanup` ends with a VACUUM that rewrites the whole index
+(871 MB in the zotero wiki in December 2026, where per-phase refreshes wrote 34 GB in 33 minutes while 40 readers ran).
+--refresh-search-index sets LLM_WIKI_REFRESH_SEARCH=1, which the orchestrator brief reads as an instruction to refresh
+the index in each phase's checks. In --after-phase, join commands with &&, not &: a single & runs the first command in
+the background, into the next phase.
 
 Each run line in loop.log names the account the session runs under: for Claude Code, the credential folder in
 CLAUDE_SECURESTORAGE_CONFIG_DIR or CLAUDE_CONFIG_DIR ("default login" without either, "API key" with
@@ -191,15 +199,17 @@ def command(agent, wiki, session, prompt, max_subagents=None):
     return os.environ["CONTINUE_INGESTION_CMD"].split() + [prompt]   # agent "custom": tests and other agents
 
 
-def session_env(agent, max_subagents=None, wait_in_session=False):
-    """The environment of a session: the loop's own, plus the agent's name, the subagent cap and the wait setting."""
+def session_env(agent, max_subagents=None, wait_in_session=False, refresh_search=False):
+    """The environment of a session: the loop's own, plus the agent's name, the subagent cap and the switches."""
     env = dict(os.environ, LLM_WIKI_AGENT=agent)
-    for k in ("LLM_WIKI_MAX_SUBAGENTS", "LLM_WIKI_WAIT_IN_SESSION"):
+    for k in ("LLM_WIKI_MAX_SUBAGENTS", "LLM_WIKI_WAIT_IN_SESSION", "LLM_WIKI_REFRESH_SEARCH"):
         env.pop(k, None)
     if max_subagents:
         env["LLM_WIKI_MAX_SUBAGENTS"] = str(max_subagents)
     if wait_in_session:
         env["LLM_WIKI_WAIT_IN_SESSION"] = "1"
+    if refresh_search:
+        env["LLM_WIKI_REFRESH_SEARCH"] = "1"
     return env
 
 
@@ -379,6 +389,9 @@ def main(argv=None):
     ap.add_argument("--wait-in-session", action="store_true",
                     help="let a session wait out a usage limit itself (sets LLM_WIKI_WAIT_IN_SESSION=1); by default "
                     "it ends its turn and the loop waits")
+    ap.add_argument("--refresh-search-index", action="store_true",
+                    help="have each phase's checks refresh the qmd index (sets LLM_WIKI_REFRESH_SEARCH=1); by default "
+                    "it is refreshed before queries instead")
     ap.add_argument("--stop", action="store_true", help="ask a running loop to stop after its current phase")
     a = ap.parse_args(argv)
     if a.start and (a.resume or a.resume_last):
@@ -442,7 +455,8 @@ def main(argv=None):
             log(f"run {runs}: {'resume ' + session if session else 'new session'} ({a.agent}, account {account}, "
                 f"open-file limit {nofile}"
                 + (f", max subagents {a.max_subagents}" if a.max_subagents else "")
-                + (", waits in session)" if a.wait_in_session else ")")
+                + (", waits in session" if a.wait_in_session else "")
+                + (", refreshes search index)" if a.refresh_search_index else ")")
                 + (f", prompt {prompt!r}" if prompt != a.prompt else ""))
             if current:
                 log(f"session {current}")
@@ -452,7 +466,8 @@ def main(argv=None):
             with open(out_path, "w") as fh:
                 proc = subprocess.Popen(cmd, cwd=wiki, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, errors="replace",
-                                        env=session_env(a.agent, a.max_subagents, a.wait_in_session))
+                                        env=session_env(a.agent, a.max_subagents, a.wait_in_session,
+                                                        a.refresh_search_index))
                 for line in proc.stdout:
                     fh.write(line)
                     fh.flush()
