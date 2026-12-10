@@ -17,6 +17,7 @@ On Windows, use `py -3 -I tools/<tool> …` (or `python`) wherever this file say
 | `split.py PARENT --section HEADING --to CHILD --summary TEXT [--title T] [--apply]` | Splits a page over the 40,000-byte limit: moves one `##`–`####` section verbatim to a new child page (for a source, a part note `PARENT--<slug>` with `type: source-part`) and leaves the heading, the summary line and a pointer in the parent. It refuses if protected text would change. Dry run by default. Pass the parent to `review.py since --neutral`, then run `catalog.py --apply` |
 | `relink.py` | Converts `↗` file links into wikilinks once the document has a source page. It skips `[!user]`, `[!reuse]` and code, and refuses to write if they would change. Dry run by default; `--apply` writes |
 | `search.py TERM… [--phrase TEXT]… [--type T] [--folder PREFIX] [--kind DOC_KIND] [--depth D] [-n 15]` | Ranked keyword search over the pages (BM25, with title, aliases, first heading and filename also ranked on their own, and tags, authors, sponsor, program and headings counted extra). Words are lowercased, split at hyphens and plural-folded; no other stemming and no embeddings, so try synonyms. Read-only |
+| `search.py --index-age` | Whether the qmd index is behind the pages: when it was updated, how many pages changed since, and whether to offer the user `qmd update && qmd embed` (exit 0 fresh, 1 stale, 2 qmd not set up) |
 | `wikimeta.py` | Shared module: a strict frontmatter parser, protected spans, page loading, derived source states, evidence links and dependents, file locks (fcntl or msvcrt), the `pending.md` queue and the `reviewed.md` ledger |
 | `test_tools.py` | Regression tests, no network, using a temporary raw root and wiki: parser, validation, protected text, Word/PowerPoint/Excel/LaTeX extraction, converter order, fingerprints, and **end-to-end update sequences**: edit → detect → queue → stamp → review → strict gate, a moved and a renamed file, an incomplete baseline, concurrent queue writers. Run after any tool change |
 
@@ -214,7 +215,8 @@ page folders only, never the raw root or the bookkeeping files. Without it, use 
   qmd embed
   ```
 
-- **Before each query session**: `qmd update && qmd embed`. **Now and then**, for example weekly: `qmd cleanup`, which
+- **Before each query session**: `python3 -I tools/search.py --index-age`, and if it reports the index stale, `qmd
+  update && qmd embed`. **Now and then**, for example weekly: `qmd cleanup`, which
   ends with a VACUUM that rewrites the whole index. **Query** with `qmd query $'intent: …\nlex:
   …\nvec: …'`,
   and `qmd search "<exact words>"` for names. Treat results as leads and cite wiki pages, not qmd docids.
@@ -368,9 +370,13 @@ empty or yes/no reason, or the field on a page that is not a source page, is an 
 
 ### Query search mechanics (AGENTS.md §8.3)
 
-Find pages by search. Where qmd is set up, refresh it with `qmd update && qmd embed` (`qmd cleanup` only now and then), then use `qmd
-query` and `qmd search`. Otherwise use `tools/search.py` (several phrasings, synonyms and abbreviations; narrow with
-`--type`, `--folder` or `--kind`).
+Find pages by search. Where qmd is set up, check it first with `python3 -I tools/search.py --index-age`. When that
+reports the index stale (pages changed since its last update, or vectors still to embed), tell the user how far behind
+it is and offer to run `qmd update && qmd embed` now, with the time estimate it gives. Search with `tools/search.py`,
+which reads the pages themselves, until the refresh has run or if the user declines, and in a headless run, where nobody
+answers. Where a sandbox blocks the GPU, suggest the user run the refresh in a terminal. `qmd cleanup` is only for now
+and then. Then use `qmd query` and `qmd search`. Otherwise use `tools/search.py` (several phrasings, synonyms and
+abbreviations; narrow with `--type`, `--folder` or `--kind`).
 
 ### Claim audit procedure (AGENTS.md §8.5)
 

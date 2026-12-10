@@ -885,5 +885,32 @@ finally:
     shutil.rmtree(_t, ignore_errors=True)
     shutil.rmtree(RAW, ignore_errors=True)
 
+
+# ---- search --index-age -----------------------------------------------------------------------------------
+import search as _search  # noqa: E402
+check("index age: minutes", _search.parse_age("  Updated:  10m ago\n") == (600, 60))
+check("index age: days", _search.parse_age("Updated: 3d ago") == (259200, 86400))
+check("index age: hours, long form", _search.parse_age("Updated: 2 hours ago") == (7200, 3600))
+check("index age: months", _search.parse_age("Updated: 2mo ago") == (5184000, 2592000))
+check("index age: just now", _search.parse_age("Updated: just now")[0] == 0)
+check("index age: unreadable", _search.parse_age("no such line") == (None, None))
+_t = tempfile.mkdtemp()
+try:
+    import time as _time
+    _now = _time.time()
+    for _d, _n, _ago in (("sources", "old", 5 * 86400), ("sources", "new", 3600), ("concepts", "c", 7200)):
+        os.makedirs(os.path.join(_t, _d), exist_ok=True)
+        _f = os.path.join(_t, _d, f"{_n}.md")
+        open(_f, "w").write("# x\n")
+        os.utime(_f, (_now - _ago, _now - _ago))
+    _st = "Documents\n  Total:    2 files indexed\n  Updated:  1d ago\nRun 'qmd embed' (26 unique hashes need vectors)\n"
+    _r = _search.index_age(_t, _st, _now)
+    check("index age: pages changed since the update are counted", _r["changed"] == 2 and _r["pages"] == 3)
+    check("index age: indexed and pending are read", _r["indexed"] == 2 and _r["pending"] == 26)
+    _r = _search.index_age(_t, "Total: 3 files indexed\nUpdated: 1m ago\n", _now)
+    check("index age: nothing changed after a recent update", _r["changed"] == 0 and _r["pending"] == 0)
+finally:
+    shutil.rmtree(_t, ignore_errors=True)
+
 print(f"\n{len(FAILS)} failed")
 sys.exit(1 if FAILS else 0)

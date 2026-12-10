@@ -17,6 +17,10 @@ sources read to that depth.
 
 Output: one line per page (score, path, type, title; for sources the read depth), then the line that matches
 best. Read-only; standard library only.
+
+`--index-age` instead reports whether the qmd index (where it is set up) is behind the pages: when it was
+updated, how many pages changed since, and whether to offer the user `qmd update && qmd embed`. Exit 0
+fresh, 1 stale, 2 qmd not set up.
 """
 import argparse
 import math
@@ -181,6 +185,90 @@ def search(pages, terms, phrases=(), a=None, limit=15):
     return out[:limit]
 
 
+# ---- --index-age: is the qmd index behind the pages? ---------------------------------------------------------
+
+UNITS = [("mo", 2592000), ("min", 60), ("sec", 1), ("hr", 3600), ("s", 1), ("m", 60), ("h", 3600), ("d", 86400),
+         ("w", 604800), ("y", 31536000)]
+
+
+def parse_age(status):
+    """(seconds since the index was updated, seconds of rounding) from `qmd status` text, or (None, None)."""
+    m = re.search(r"^\s*Updated:\s*(.+?)\s*$", status, re.M)
+    if not m:
+        return None, None
+    text = m.group(1).lower()
+    if text.startswith(("just now", "now")):
+        return 0, 60
+    m = re.match(r"(\d+)\s*([a-z]+)\s+ago", text)
+    if not m:
+        return None, None
+    for unit, secs in UNITS:
+        if m.group(2) == unit or (len(unit) > 1 and m.group(2).startswith(unit)) or \
+                (len(unit) == 1 and m.group(2)[0] == unit and not any(m.group(2).startswith(u) for u, _ in UNITS[:4])):
+            return int(m.group(1)) * secs, secs
+    return None, None
+
+
+def index_age(root, status, now):
+    """What the qmd index misses: age, pages on disk, pages indexed, pages changed since, hashes still to embed."""
+    age, unit = parse_age(status)
+    indexed = re.search(r"Total:\s*([\d,]+)\s+files? indexed", status)
+    pending = re.search(r"([\d,]+)\s+(?:unique\s+)?(?:hashes|documents?|files?|chunks?)\s+need", status)
+    since = None if age is None else now - age - unit
+    pages = changed = 0
+    for d in wikimeta.DIRS:
+        try:
+            entries = os.scandir(os.path.join(root, d))
+        except FileNotFoundError:
+            continue
+        for e in entries:
+            if e.name.endswith(".md") and e.is_file():
+                pages += 1
+                if since is not None and e.stat().st_mtime > since:
+                    changed += 1
+    return dict(age=age, pages=pages, changed=changed,
+                indexed=int(indexed.group(1).replace(",", "")) if indexed else None,
+                pending=int(pending.group(1).replace(",", "")) if pending else 0)
+
+
+def age_text(seconds):
+    for unit, secs in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if seconds >= secs:
+            n = seconds // secs
+            return f"{n} {unit}{'s' if n != 1 else ''}"
+    return "under a minute"
+
+
+def report_index_age(root="."):
+    """Print whether the qmd index is behind the pages. Exit 0 fresh, 1 stale, 2 qmd not set up."""
+    import shutil, subprocess, time
+    if not shutil.which("qmd") or not os.path.exists(os.path.join(root, ".qmd")):
+        print("qmd is not set up in this wiki: search with tools/search.py")
+        return 2
+    try:
+        status = subprocess.run(["qmd", "status"], cwd=root, capture_output=True, text=True, timeout=120).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"qmd status failed ({e}): search with tools/search.py")
+        return 2
+    r = index_age(root, status, time.time())
+    gap = (r["indexed"] is not None and r["indexed"] != r["pages"])
+    stale = r["age"] is None or r["changed"] or r["pending"] or gap
+    when = "at an unknown time" if r["age"] is None else f"{age_text(r['age'])} ago"
+    parts = [f"qmd index updated {when}", f"{r['indexed'] if r['indexed'] is not None else '?'} of {r['pages']} pages indexed",
+             f"{r['changed']} pages changed since"]
+    if r["pending"]:
+        parts.append(f"{r['pending']} still to embed")
+    print(", ".join(parts) + ".")
+    if not stale:
+        print("Fresh: qmd covers every page.")
+        return 0
+    todo = max(r["changed"], r["pending"], abs((r["indexed"] or 0) - r["pages"]) if gap else 0)
+    est = f", roughly {max(1, round(todo / 60))} min to embed" if todo else ""
+    print(f"Stale: offer the user `qmd update && qmd embed`{est}. Until it runs, search with tools/search.py, "
+          "which reads the pages themselves. `qmd cleanup` is only for now and then.")
+    return 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("terms", nargs="*", help="search words (any order; a page needs only some)")
@@ -190,7 +278,11 @@ def main():
     ap.add_argument("--kind", help="doc_kind of sources")
     ap.add_argument("--depth", choices=DEPTHS)
     ap.add_argument("-n", type=int, default=15, help="results to show (default 15)")
+    ap.add_argument("--index-age", action="store_true",
+                    help="report whether the qmd index is behind the pages, and whether to offer a refresh")
     a = ap.parse_args()
+    if a.index_age:
+        return report_index_age()
     if not a.terms and not a.phrase:
         ap.error("give search words or --phrase")
     pages = wikimeta.load_pages()

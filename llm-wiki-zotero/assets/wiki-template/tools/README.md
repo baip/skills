@@ -14,6 +14,7 @@ without changing the policy. Set up {{DATE}} ({{ENVIRONMENT}}).
 | `split.py PARENT --section HEADING --to CHILD --summary TEXT [--title T] [--apply]` | Splits a concept, entity, topic or source page over the 40,000-byte limit (lint `size`, AGENTS.md §11): moves one `##`–`####` section verbatim to a new child page (for a source, a part note `PARENT--<slug>` with `type: source-part`) and leaves the heading, the summary line and a pointer in the parent. It refuses if protected text would change. Dry run by default. Pass the parent to `review.py since --neutral`, then run `catalog.py --apply` |
 | `relink.py` | Converts `↗` Zotero links into wikilinks once the item has a source page. It skips `[!user]` callouts and code, and refuses to write if they would change. Dry run by default; `--apply` writes |
 | `search.py TERM… [--phrase TEXT]… [--type T] [--collection PREFIX] [--depth D] [-n 15]` | Ranked keyword search over the pages, for queries (AGENTS.md §8.3): BM25 over each page, with title, aliases, first heading and filename also ranked on their own, and tags, authors, citekey and headings counted extra. Words are lowercased, split at hyphens and plural-folded; no other stemming and no embeddings, so try synonyms. Prints score, path, type, title, read depth and the best-matching line. Read-only |
+| `search.py --index-age` | Whether the qmd index is behind the pages: when it was updated, how many pages changed since, and whether to offer the user `qmd update && qmd embed` (exit 0 fresh, 1 stale, 2 qmd not set up) |
 | `wikimeta.py` | Shared module: a strict frontmatter parser, protected spans, page loading, derived source states, evidence links and dependents, the `pending.md` queue and the `reviewed.md` ledger |
 | `test_tools.py` | Regression tests, no network. They cover the parser (YAML quoting), validation, protected text (``` and ~~~ fences, inline code, `[!user]`), the integration proxy, fingerprint fixtures, and **end-to-end update sequences** in a temporary wiki: detect → queue → stamp → review → strict gate. These include an interrupted stamp, an incomplete baseline, a v2→v3 migration that hides a change, evidence vs Connections dependencies, and 8 concurrent queue writers. Run after any tool change |
 
@@ -254,10 +255,10 @@ use `tools/search.py`.
   qmd embed
   ```
 
-- **Before each query session**: `qmd update && qmd embed`, which re-index and re-embed only pages that changed (the
-  first run after an ingestion batch embeds all its new pages). **Now and then**, for example weekly: `qmd cleanup`,
-  which drops what no longer belongs to any page (old page versions, deleted pages) and ends with a VACUUM that
-  rewrites the whole index.
+- **Before each query session**: `python3 -I tools/search.py --index-age` says whether the index is behind the pages.
+  If it is, `qmd update && qmd embed` re-index and re-embed only pages that changed (the first run after an ingestion
+  batch embeds all its new pages). **Now and then**, for example weekly: `qmd cleanup`, which drops what no longer
+  belongs to any page (old page versions, deleted pages) and ends with a VACUUM that rewrites the whole index.
 - **Query**: write the structured form yourself rather than pasting the question:
   `qmd query $'intent: <what to find, and what to avoid>\nlex: <exact terms, abbreviations, names>\nvec: <the idea in
   the wiki's own wording>'`. Use `qmd search "<exact words>"` for names and rare terms. Useful options: `-n 10`,
@@ -420,10 +421,14 @@ Use `year: undated` only when no publication date can be verified. Explain the m
 
 ### Query search mechanics (AGENTS.md §8.3)
 
-Find pages by search. Where qmd is set up (`.qmd` at the wiki root; tools/README.md), refresh it with `qmd update && qmd
-embed` (`qmd cleanup` only now and then), then use `qmd query` with `intent:`, `lex:` and `vec:` lines you write yourself, and `qmd search`
-for exact names. Otherwise use `tools/search.py` (try several phrasings, synonyms and abbreviations; narrow with
-`--type` or `--collection`).
+Find pages by search. Where qmd is set up (`.qmd` at the wiki root; tools/README.md), check it first with `python3 -I
+tools/search.py --index-age`. When that reports the index stale (pages changed since its last update, or vectors still
+to embed), tell the user how far behind it is and offer to run `qmd update && qmd embed` now, with the time estimate it
+gives. Search with `tools/search.py`, which reads the pages themselves, until the refresh has run or if the user
+declines, and in a headless run, where nobody answers. Where a sandbox blocks the GPU, suggest the user run the refresh
+in a terminal. `qmd cleanup` is only for now and then. Then use `qmd query` with `intent:`, `lex:` and `vec:` lines you
+write yourself, and `qmd search` for exact names. Otherwise use `tools/search.py` (try several phrasings, synonyms and
+abbreviations; narrow with `--type` or `--collection`).
 
 ### Claim audit procedure (AGENTS.md §8.5)
 
