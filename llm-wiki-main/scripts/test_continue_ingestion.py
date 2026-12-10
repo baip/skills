@@ -67,11 +67,12 @@ class Outputs(unittest.TestCase):
 FAKE = r'''#!/bin/sh
 # fake agent: the script in $PLAN lists one action per run (commit, limit, dirty, idle)
 n=$(cat "$STATE" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$STATE"; echo "$*" >> "$STATE.prompts"
-echo "${LLM_WIKI_AGENT:-}:${LLM_WIKI_MAX_SUBAGENTS:-}" >> "$STATE.env"
+echo "${LLM_WIKI_AGENT:-}:${LLM_WIKI_MAX_SUBAGENTS:-}:${LLM_WIKI_WAIT_IN_SESSION:-}" >> "$STATE.env"
 act=$(sed -n "${n}p" "$PLAN")
 case "$act" in
   commit) echo $n > page$n.md; git add -A; git commit -qm "phase $n"; echo "committed";;
   limit) echo "You've hit your usage limit. Try again in 0h 0m";;
+  selflimit) echo x > stray.md; echo "The reviews were cut off. Usage limit: try again in 0h 0m";;
   interrupt) echo '{"type":"thread.started","thread_id":"T9"}'; sleep 0.2; kill -INT $PPID; sleep 1;;
   credits) echo x > stray.md; echo "Your workspace is out of credits. Add credits to continue.";;
   dirty) echo x > stray.md; echo "left a file";;
@@ -105,6 +106,39 @@ class LastIncomplete(unittest.TestCase):
             self.assertIsNone(ci.last_incomplete(f))
             f.write_text(LOG.split("2026-11-20T11:00:31")[0])
             self.assertIsNone(ci.last_incomplete(f))
+
+
+class Accounts(unittest.TestCase):
+    def test_claude_folder_or_default(self):
+        home = str(Path.home())
+        self.assertEqual(ci.agent_account("claude", {"CLAUDE_SECURESTORAGE_CONFIG_DIR": home + "/.claude-x"}), "~/.claude-x")
+        self.assertEqual(ci.agent_account("claude", {"CLAUDE_CONFIG_DIR": "/opt/c"}), "/opt/c")
+        self.assertEqual(ci.agent_account("claude", {"ANTHROPIC_API_KEY": "k"}), "API key")
+        self.assertEqual(ci.agent_account("claude", {}), "default login")
+
+    def test_codex_email_from_auth_file(self):
+        import base64
+        claims = base64.urlsafe_b64encode(json.dumps({"email": "a@b.edu"}).encode()).decode().rstrip("=")
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "auth.json").write_text(json.dumps({"tokens": {"id_token": f"h.{claims}.s"}}))
+            self.assertEqual(ci.agent_account("codex", {"CODEX_HOME": d}), f"a@b.edu ({d})")
+            Path(d, "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "k"}))
+            self.assertEqual(ci.agent_account("codex", {"CODEX_HOME": d}), f"API key ({d})")
+            Path(d, "auth.json").unlink()
+            self.assertEqual(ci.agent_account("codex", {"CODEX_HOME": d}), f"unknown ({d})")
+
+    def test_last_account_and_change(self):
+        log = ("2026-12-09T10:00:00 run 1: new session (claude, account ~/.claude-a, open-file limit 9)\n"
+               "2026-12-09T10:00:00 session S1\n"
+               "2026-12-09T11:00:00 run 2: resume S1 (claude, account ~/.claude-b, open-file limit 9, max subagents 2)\n"
+               "2026-12-09T11:00:00 session S1\n"
+               "2026-12-09T12:00:00 run 3: new session (claude, open-file limit 9)\n"
+               "2026-12-09T12:00:00 session S2\n")
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d, "loop.log"); f.write_text(log)
+            self.assertEqual(ci.last_account(f, "S1"), "~/.claude-b")
+            self.assertIsNone(ci.last_account(f, "S2"))
+            self.assertIsNone(ci.last_account(f, "S9"))
 
 
 class Locks(unittest.TestCase):
@@ -239,12 +273,12 @@ class Loop(unittest.TestCase):
 
     def test_session_env_names_agent(self):
         commits, log = self.run_plan(["commit", "idle"])
-        self.assertEqual(self.envs, ["custom:", "custom:"])
-        self.assertIn("(custom, open-file limit", log)
+        self.assertEqual(self.envs, ["custom::", "custom::"])
+        self.assertIn("(custom, account n/a, open-file limit", log)
 
     def test_max_subagents_reaches_session(self):
         commits, log = self.run_plan(["commit", "idle"], "--max-subagents", "2")
-        self.assertEqual(self.envs, ["custom:2", "custom:2"])
+        self.assertEqual(self.envs, ["custom:2:", "custom:2:"])
         self.assertIn(", max subagents 2)", log)
         self.assertEqual(ci.RUN_LINE.match(log.splitlines()[0]).group(2), "custom")
 
@@ -269,6 +303,22 @@ class Loop(unittest.TestCase):
             os.environ.pop("LLM_WIKI_MAX_SUBAGENTS")
         self.assertEqual(env["LLM_WIKI_AGENT"], "claude")
         self.assertNotIn("LLM_WIKI_MAX_SUBAGENTS", env)
+
+    def test_wait_in_session_reaches_session(self):
+        commits, log = self.run_plan(["commit", "idle"], "--wait-in-session")
+        self.assertEqual(self.envs, ["custom::1", "custom::1"])
+        self.assertIn(", waits in session)", log)
+
+    def test_session_hands_limit_to_loop(self):
+        # a session that ends its turn at a usage limit, work in place, is waited on and resumed like any limit
+        commits, log = self.run_plan(["selflimit", "commit", "idle"])
+        self.assertEqual(commits, 1)
+        self.assertIn("usage limit: waiting until", log)
+
+    def test_run_line_names_account(self):
+        commits, log = self.run_plan(["commit", "idle"])
+        self.assertIn("(custom, account n/a, open-file limit", log)
+        self.assertEqual(ci.RUN_LINE.match(log.splitlines()[0]).group(2), "custom")
 
     def test_max_phases(self):
         commits, log = self.run_plan(["commit"] * 5, "--max-phases", "3")

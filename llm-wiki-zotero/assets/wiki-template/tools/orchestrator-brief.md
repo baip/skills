@@ -62,6 +62,11 @@ about 80 times per phase, so read only what this brief names.
   uncommitted.
 - **Interruptions.** After a stop or a usage limit, filed pages are the checkpoint. Start fresh subagents for unfiled
   items, never resume old ones, and do not re-read filed papers.
+- **Usage limits.** Do not wait for a usage-limit reset inside the session (no sleep, timer or background wait)
+  unless `$LLM_WIKI_WAIT_IN_SESSION` is `1`. When a limit stops you or your subagents, leave the work in place and
+  end your turn with a final line `Usage limit: resets <the time the message gives>`. The ingestion loop waits and
+  resumes this session, possibly under another account. A limit reported earlier in the session's history is not a
+  limit now: after a resume, carry on until a call actually fails.
 
 ## Reading phase
 

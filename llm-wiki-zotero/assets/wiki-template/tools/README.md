@@ -158,6 +158,12 @@ Lint checks the line format, outcome, basis length and links.
   `subagents_at_once_by_agent`. `--max-subagents N` sets `LLM_WIKI_MAX_SUBAGENTS=N`, an upper bound per session, and
   for Codex also passes `-c agents.max_concurrent_threads_per_session=N`, a cap Codex enforces (allow a margin: it may
   count the orchestrating thread). Claude Code has no such setting. Give it again with `--continue` or `--resume`.
+  A session does not wait out a usage limit itself: it ends its turn with a final `Usage limit: resets …` line and
+  the loop waits and resumes it, perhaps after you restarted the loop under another account, whose quota a session
+  waiting for the old reset would leave unused. `--wait-in-session` sets `LLM_WIKI_WAIT_IN_SESSION=1` to let
+  sessions wait instead. Each run line in `loop.log` names the account: the Claude Code credential folder
+  (`CLAUDE_SECURESTORAGE_CONFIG_DIR` or `CLAUDE_CONFIG_DIR`, else the default login), since `claude auth status`
+  does not follow it, or the Codex email in `auth.json`. A resume under another account is logged as such.
   Subagents write their full reports to `<cache>/reports/` and return one line, which keeps the orchestrator's context
   small (measured 2026-11-02: one session through all phases reached 300k tokens per call, 2.7M tokens).
 - **A small orchestrator context** (AGENTS.md §8.2b). These rules hold for any agent; only the mechanics differ.

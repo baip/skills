@@ -7,6 +7,7 @@
   python3 continue_ingestion.py WIKI --continue    # resume the loop's last session that did not commit its phase
   python3 continue_ingestion.py WIKI --stop        # end the loop after the current phase
   python3 continue_ingestion.py WIKI --agent claude --max-subagents 2   # cap subagents per session
+  python3 continue_ingestion.py WIKI --wait-in-session    # let a session wait out a usage limit itself
 
 Each run starts a fresh headless session (`codex exec`, `claude -p`) with the prompt "Continue ingestion" in WIKI. The
 wiki's schema makes every phase end with a commit, so a new commit means the phase finished and the next one starts.
@@ -46,11 +47,23 @@ at once in each session, and for Codex passes -c agents.max_concurrent_threads_p
 enforces (whether it counts the orchestrating thread itself is not documented, so allow a margin). Claude Code has no
 such setting and relies on the session honoring the variable. Give --max-subagents again with --continue or --resume.
 
+Usage limits are waited out by the loop, not by the session. A session that meets a limit (its own, or its subagents')
+ends its turn with the work in place and a final line such as "Usage limit: resets 3pm (America/New_York)", and the
+loop waits and resumes it, perhaps after you restarted the loop under another account. A session that waited itself
+would keep waiting for a reset that a new account does not have. --wait-in-session sets LLM_WIKI_WAIT_IN_SESSION=1,
+which the orchestrator brief reads as permission to wait inside the session instead.
+
+Each run line in loop.log names the account the session runs under: for Claude Code, the credential folder in
+CLAUDE_SECURESTORAGE_CONFIG_DIR or CLAUDE_CONFIG_DIR ("default login" without either, "API key" with
+ANTHROPIC_API_KEY), since `claude auth status` does not follow the first; for Codex, the email in
+$CODEX_HOME/auth.json (default ~/.codex), or "API key". --continue logs when the account differs from the one the
+session last ran under.
+
 Raw output of every run goes to ~/.cache/llm-wiki/continue-ingestion/<wiki folder>/, with a summary in loop.log, which
 names each run's session as soon as it starts. After Ctrl-C the loop logs the session to pass to --resume.
 Identical copies live in the llm-wiki-zotero, llm-wiki-main and llm-wiki-zotero-chatgpt skills: change all three.
 """
-import argparse, datetime as dt, json, os, re, shutil, subprocess, sys, time, uuid
+import argparse, base64, datetime as dt, json, os, re, shutil, subprocess, sys, time, uuid
 from pathlib import Path
 
 PROMPT = "Continue ingestion"
@@ -58,6 +71,7 @@ CODEX_APP = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app
 NO_CREDITS = re.compile(r"out of credits|add credits|insufficient (?:credits|quota)|billing", re.I)
 LIMIT_WORDS = re.compile(r"usage limit|rate limit|limit reached|hit your limit|limit.{0,40}reset", re.I)
 RUN_LINE = re.compile(r"^(\S+) run \d+: .*\((codex|claude|custom)[,)]")
+ACCOUNT_IN_RUN = re.compile(r"\((?:codex|claude|custom), account (.+?), open-file limit")
 SESSION_LINE = re.compile(r"^(\S+) session (\S+)$")
 COMMIT_LINE = re.compile(r"^\S+ phase committed: ")
 
@@ -177,13 +191,48 @@ def command(agent, wiki, session, prompt, max_subagents=None):
     return os.environ["CONTINUE_INGESTION_CMD"].split() + [prompt]   # agent "custom": tests and other agents
 
 
-def session_env(agent, max_subagents=None):
-    """The environment of a session: the loop's own, plus the agent's name and the subagent cap."""
+def session_env(agent, max_subagents=None, wait_in_session=False):
+    """The environment of a session: the loop's own, plus the agent's name, the subagent cap and the wait setting."""
     env = dict(os.environ, LLM_WIKI_AGENT=agent)
-    env.pop("LLM_WIKI_MAX_SUBAGENTS", None)
+    for k in ("LLM_WIKI_MAX_SUBAGENTS", "LLM_WIKI_WAIT_IN_SESSION"):
+        env.pop(k, None)
     if max_subagents:
         env["LLM_WIKI_MAX_SUBAGENTS"] = str(max_subagents)
+    if wait_in_session:
+        env["LLM_WIKI_WAIT_IN_SESSION"] = "1"
     return env
+
+
+def short_home(path):
+    home = str(Path.home())
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def agent_account(agent, env=None):
+    """A label for the account the agent will run under, read locally without a model call."""
+    env = os.environ if env is None else env
+    if agent == "claude":
+        for k in ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CONFIG_DIR"):
+            if env.get(k):
+                return short_home(env[k])
+        return "API key" if env.get("ANTHROPIC_API_KEY") else "default login"
+    if agent == "codex":
+        home = env.get("CODEX_HOME") or str(Path.home() / ".codex")
+        where = f" ({short_home(home)})" if env.get("CODEX_HOME") else ""
+        try:
+            auth = json.loads((Path(home) / "auth.json").read_text())
+        except (OSError, ValueError):
+            return "unknown" + where
+        if (auth.get("auth_mode") or "").lower() == "apikey" or (auth.get("OPENAI_API_KEY") and not auth.get("tokens")):
+            return "API key" + where
+        token = ((auth.get("tokens") or {}).get("id_token")) or ""
+        try:
+            part = token.split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+            return (claims.get("email") or "unknown") + where
+        except (IndexError, ValueError, TypeError):
+            return "unknown" + where
+    return "n/a"
 
 
 def parse_output(agent, out):
@@ -237,6 +286,24 @@ def last_incomplete(log_file):
             found = (m.group(2), agent, m.group(1))
         elif COMMIT_LINE.match(line):
             found = None
+    return found
+
+
+def last_account(log_file, session):
+    """The account label of the last run of `session` in loop.log, or None (also for logs without accounts)."""
+    account, found = None, None
+    try:
+        lines = Path(log_file).read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        return None
+    for line in lines:
+        if RUN_LINE.match(line):
+            m = ACCOUNT_IN_RUN.search(line)
+            account = m.group(1) if m else None
+            continue
+        m = SESSION_LINE.match(line)
+        if m and m.group(2) == session:
+            found = account
     return found
 
 
@@ -309,6 +376,9 @@ def main(argv=None):
                     help="start by resuming the loop's last session that did not commit its phase (as --resume)")
     ap.add_argument("--max-subagents", type=int, metavar="N",
                     help="most subagents at once per session: sets LLM_WIKI_MAX_SUBAGENTS, and caps Codex's threads")
+    ap.add_argument("--wait-in-session", action="store_true",
+                    help="let a session wait out a usage limit itself (sets LLM_WIKI_WAIT_IN_SESSION=1); by default "
+                    "it ends its turn and the loop waits")
     ap.add_argument("--stop", action="store_true", help="ask a running loop to stop after its current phase")
     a = ap.parse_args(argv)
     if a.start and (a.resume or a.resume_last):
@@ -367,16 +437,22 @@ def main(argv=None):
             if a.agent == "claude" and not session:
                 current = str(uuid.uuid4())       # Claude Code prints its session id only at the end
                 cmd += ["--session-id", current]
-            log(f"run {runs}: {'resume ' + session if session else 'new session'} ({a.agent}, open-file limit {nofile}"
-                + (f", max subagents {a.max_subagents})" if a.max_subagents else ")")
+            account = agent_account(a.agent)
+            before_account = last_account(log_dir / "loop.log", session) if session else None
+            log(f"run {runs}: {'resume ' + session if session else 'new session'} ({a.agent}, account {account}, "
+                f"open-file limit {nofile}"
+                + (f", max subagents {a.max_subagents}" if a.max_subagents else "")
+                + (", waits in session)" if a.wait_in_session else ")")
                 + (f", prompt {prompt!r}" if prompt != a.prompt else ""))
             if current:
                 log(f"session {current}")
+            if before_account and before_account != account:
+                log(f"account changed for session {session}: {before_account} -> {account}")
             out_path = log_dir / f"{dt.datetime.now():%Y%m%d-%H%M%S}-run{runs}.out"
             with open(out_path, "w") as fh:
                 proc = subprocess.Popen(cmd, cwd=wiki, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True, errors="replace",
-                                        env=session_env(a.agent, a.max_subagents))
+                                        env=session_env(a.agent, a.max_subagents, a.wait_in_session))
                 for line in proc.stdout:
                     fh.write(line)
                     fh.flush()
