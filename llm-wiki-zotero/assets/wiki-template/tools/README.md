@@ -147,6 +147,7 @@ Lint checks the line format, outcome, basis length and links.
   deletes them. `--interactive` adds the interactive and app sessions in the wiki, and `--headless` the other
   headless sessions, whatever their prompt. `-v` lists each session, and `-vv` adds its first and last prompt.
   A Claude Code session still open is never selected, but an open Codex window idle that long is, so close it first.
+  Codex subagent and auto-review threads whose session is already gone are selected too, as orphans.
   To begin a new batch the same way, add `--start "Ingest the Zotero collection <name>"`: only the first session gets
   that request, and every later one gets "Continue ingestion".
   The qmd index is refreshed before queries, not during ingestion: readers and integrators search with

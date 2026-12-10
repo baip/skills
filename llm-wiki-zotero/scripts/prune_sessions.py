@@ -25,6 +25,9 @@ whatever their first prompt, by the same rules. A Claude Code session that is st
 for --hours is selected, so close it first or raise --hours.
 
 Codex: the session, its subagents and its auto-review threads are deleted with `codex delete --force`, children first.
+Subagent and auto-review threads whose session is already gone (deleted before this script followed them, or by other
+means; 1,658 such auto-review threads had piled up by December 2026) are selected too, as "orphan", by the same
+folder and age rules and without --interactive or --headless.
 The script reads ~/.codex/state_5.sqlite (or $CODEX_HOME) and the first line of each auto-review rollout.
 
 Claude Code has no command to delete one session (`claude purge` deletes a whole project). The script deletes the
@@ -138,6 +141,15 @@ def guardian_parent(path):
         return None
 
 
+def spawn_parent(source):
+    """The parent thread named in a spawned subagent's source, e.g. {"subagent":{"thread_spawn":{"parent_thread_id":…}}}."""
+    try:
+        spawn = (json.loads(source).get("subagent") or {}).get("thread_spawn") or {}
+    except (ValueError, AttributeError):
+        return None
+    return spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+
+
 def codex_sessions(in_wiki, interactive=False, headless=False):
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
     dbp = home / "state_5.sqlite"
@@ -146,14 +158,21 @@ def codex_sessions(in_wiki, interactive=False, headless=False):
     db = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True)
     rows = db.execute("select id, rollout_path, updated_at, source, cwd, first_user_message from threads").fetchall()
     info = {r[0]: r for r in rows}
-    children = {}
+    children, parent_of = {}, {}
     for parent, child in db.execute("select parent_thread_id, child_thread_id from thread_spawn_edges"):
         children.setdefault(parent, []).append(child)
+        parent_of[child] = parent
     for tid, path, _, source, *_ in rows:
         if '"guardian"' in source:
             parent = guardian_parent(path)
             if parent:
                 children.setdefault(parent, []).append(tid)
+                parent_of[tid] = parent
+        elif source.startswith("{") and tid not in parent_of:
+            parent = spawn_parent(source)
+            if parent:
+                children.setdefault(parent, []).append(tid)
+                parent_of[tid] = parent
     db.close()
 
     def tree(tid):        # children before parents
@@ -167,9 +186,11 @@ def codex_sessions(in_wiki, interactive=False, headless=False):
     for tid, _, _, source, cwd, msg in rows:
         if not in_wiki(cwd):
             continue
-        if source.startswith("{"):          # subagent or auto-review thread, deleted with its session
-            continue
-        if source in CODEX_HEADLESS:
+        if source.startswith("{"):          # subagent or auto-review thread: deleted with its session, if it has one
+            if parent_of.get(tid) in info:
+                continue
+            kind = "orphan"
+        elif source in CODEX_HEADLESS:
             kind = "loop" if is_loop_prompt(msg) else "headless" if headless else None
         else:
             kind = "interactive" if interactive else None
@@ -339,7 +360,9 @@ def main(argv=None):
     for (agent, kind, w), (n, m, b) in sorted(groups.items()):
         print(f"{agent:6s} {kind:11s} {n:5d} sessions {m:6d} threads {b / 1e9:6.2f} GB  {w}")
     kinds = ["loop"] + ["headless"] * a.headless + ["interactive"] * a.interactive
-    what = kinds[0] if len(kinds) == 1 else " and ".join(kinds) if len(kinds) == 2 else "loop, headless, and interactive"
+    kinds += ["orphan"] * any(s.kind == "orphan" for s in selected)
+    what = kinds[0] if len(kinds) == 1 else " and ".join(kinds) if len(kinds) == 2 else \
+        ", ".join(kinds[:-1]) + ", and " + kinds[-1]
     print(f"Total: {len(selected)} {what} sessions idle over {a.hours:g} h, "
           f"{sum(g[2] for g in groups.values()) / 1e9:.2f} GB. Kept {len(found) - len(selected)} recent sessions"
           + (f" and {open_} open Claude Code sessions." if open_ else "."))

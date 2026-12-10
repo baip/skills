@@ -66,6 +66,12 @@ class Prune(unittest.TestCase):
         thread("ask", "exec", self.wiki, "What is in this wiki?", OLD)               # other prompt
         thread("away", "exec", self.other, "Continue ingestion", OLD)                # other folder
         db.execute("insert into threads values ('empty', '', ?, 'cli', ?, '')", (int(OLD), str(self.wiki)))  # no rollout
+        # threads whose session is already gone: selected as orphans when old and in the wiki
+        thread("lost-g", '{"subagent":{"other":"guardian"}}', self.wiki, "", OLD, parent="gone")
+        thread("lost-s", '{"subagent":{"thread_spawn":{"parent_thread_id":"gone2","depth":1}}}', self.wiki, "", OLD)
+        thread("lost-new", '{"subagent":{"other":"guardian"}}', self.wiki, "", time.time(), parent="gone")
+        thread("lost-away", '{"subagent":{"other":"guardian"}}', self.other, "", OLD, parent="gone")
+        thread("kid", '{"subagent":{"thread_spawn":{"parent_thread_id":"ask","depth":1}}}', self.wiki, "", OLD)
         db.commit()
         db.close()
 
@@ -116,11 +122,12 @@ class Prune(unittest.TestCase):
     def test_dry_run_selects_only_old_headless_loop_sessions(self):
         code, out = self.run_prune("-v")
         self.assertEqual(code, 0)
-        self.assertIn("Total: 3 loop sessions", out)
-        self.assertIn("Kept 2 recent", out)
-        for sid in ("loop", "c-loop", "c-start"):
+        self.assertIn("Total: 5 loop and orphan sessions", out)
+        self.assertIn("Kept 3 recent", out)
+        for sid in ("loop", "c-loop", "c-start", "lost-g", "lost-s"):
             self.assertIn(f" {sid} ", out)
-        for sid in ("fresh", "tui", "ask", "away", "c-new", "c-tui", "c-away", "c-vscode", "c-open", "c-ask"):
+        for sid in ("fresh", "tui", "ask", "away", "c-new", "c-tui", "c-away", "c-vscode", "c-open", "c-ask",
+                    "lost-new", "lost-away", "kid"):
             self.assertNotIn(f" {sid} ", out)
         self.assertFalse(self.log.exists())
         self.assertTrue((self.claude / "projects" / "-wiki" / "c-loop.jsonl").exists())
@@ -128,7 +135,7 @@ class Prune(unittest.TestCase):
     def test_delete(self):
         code, _ = self.run_prune("--delete")
         self.assertEqual(code, 0)
-        self.assertEqual(self.log.read_text().split(), ["reader", "guard", "loop"])    # children first
+        self.assertEqual(self.log.read_text().split(), ["reader", "guard", "loop", "lost-g", "lost-s"])  # children first
         proj = self.claude / "projects" / "-wiki"
         for sid in ("c-loop", "c-start"):
             self.assertFalse((proj / f"{sid}.jsonl").exists())
@@ -141,7 +148,7 @@ class Prune(unittest.TestCase):
 
     def test_interactive(self):
         code, out = self.run_prune("--interactive", "-v")
-        self.assertIn("Total: 7 loop and interactive sessions", out)
+        self.assertIn("Total: 9 loop, interactive, and orphan sessions", out)
         self.assertIn("and 1 open Claude Code sessions", out)
         for sid in ("loop", "tui", "empty", "c-loop", "c-start", "c-tui", "c-vscode"):
             self.assertIn(f" {sid} ", out)
@@ -149,7 +156,7 @@ class Prune(unittest.TestCase):
             self.assertNotIn(f" {sid} ", out)
         code, _ = self.run_prune("--interactive", "--delete")
         self.assertEqual(code, 0)
-        self.assertEqual(sorted(self.log.read_text().split()), ["empty", "guard", "loop", "reader", "tui"])
+        self.assertEqual(sorted(self.log.read_text().split()), ["empty", "guard", "loop", "lost-g", "lost-s", "reader", "tui"])
         proj = self.claude / "projects" / "-wiki"
         for sid in ("c-tui", "c-vscode"):
             self.assertFalse((proj / f"{sid}.jsonl").exists())
@@ -165,16 +172,16 @@ class Prune(unittest.TestCase):
 
     def test_headless(self):
         code, out = self.run_prune("--headless", "-v")
-        self.assertIn("Total: 6 loop and headless sessions", out)
+        self.assertIn("Total: 8 loop, headless, and orphan sessions", out)
         for sid in ("loop", "ask", "c-loop", "c-start", "c-ask", "c-sdk"):
             self.assertIn(f" {sid} ", out)
         for sid in ("tui", "fresh", "away", "c-tui", "c-vscode", "c-open", "c-new"):
             self.assertNotIn(f" {sid} ", out)
         _, out = self.run_prune("--headless", "--interactive")
-        self.assertIn("Total: 10 loop, headless, and interactive sessions", out)
+        self.assertIn("Total: 12 loop, headless, interactive, and orphan sessions", out)
         self.assertIn("0.00 GB", out)        # the thread without a rollout adds no size
         self.run_prune("--headless", "--delete")
-        self.assertEqual(sorted(self.log.read_text().split()), ["ask", "guard", "loop", "reader"])
+        self.assertEqual(sorted(self.log.read_text().split()), ["ask", "guard", "kid", "loop", "lost-g", "lost-s", "reader"])  # kid goes with its session ask
         self.assertFalse((self.claude / "projects" / "-wiki" / "c-sdk.jsonl").exists())
         self.assertTrue((self.claude / "projects" / "-wiki" / "c-tui.jsonl").exists())
 
