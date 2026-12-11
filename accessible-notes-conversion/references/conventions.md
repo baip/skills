@@ -139,9 +139,22 @@ Transcribe the notation the original uses, correctly typeset:
   differential. `\vec{F}` for vectors, `\tilde{V}` per mole, `\hat{V}` per
   mass, `\dot{m}` rates, `\bar{V}` partial molar, or whatever the original's
   own marks mean. An underline that is notation (`\underline{V}`) stays.
-- Delimiters as the original draws them. No `\left( … \right)` round a plain
-  fraction unless the original has the brackets. `\Biggl[ … \Biggr]` and an
-  evaluation bar `\Biggr|_{P=P_0}` where it does.
+- Grouping brackets nest in one order, from the inside out: parentheses,
+  then square brackets, then curly braces, `\{ [ ( ) ] \}`, whatever the
+  original draws. A pair takes its type from the deepest pair inside it, so
+  `\exp(-x)` but `\ln[1 - \exp(-x)]` and
+  `\{\ln[1 - \exp(-x)] + x\}`, and a squared group is
+  `[1 - \exp(-x)]^{2}` once it holds a pair. Beyond three levels, keep
+  braces. Brackets that carry meaning keep it: a set `\{n_{i}\}`, an
+  interval, a commutator, the parentheses of a thermodynamic derivative
+  `(\partial U/\partial S)_{V}`, and an evaluation bar. A set does not
+  count as a level, but a label such as the `(1)` of `y^{(1)}` does, so
+  `S[U^{(1)}, V^{(1)}]`. This is the author's preference and holds over
+  the original's own brackets. `notation_lint.py` warns on a pair out of
+  order.
+- No `\left( … \right)` round a plain fraction unless the original has the
+  brackets. `\Biggl[ … \Biggr]` and an evaluation bar `\Biggr|_{P=P_0}`
+  where it does.
 - Hand annotations are typeset, not described: `\cancel{…}` for a struck
   term, `\underbrace{…}_{0}` for a term marked zero, a labelled
   `\underbrace{…}_{\text{…}}`, `\overset{…}{=}` for a reason written over

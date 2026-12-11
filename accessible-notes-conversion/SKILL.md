@@ -37,7 +37,7 @@ originals/  work/    the originals and page images, untracked
 | `scripts/init_project.py` | scaffold a new project, or `--update-toolkit` in an existing one |
 | `scripts/render_pages.py` | render an original's pages (and zoomed crops) to read them |
 | `scripts/contact_sheet.py` | render changed SVG figures onto one PNG, each beside its original, to inspect and send |
-| `scripts/notation_lint.py` | flag notation compromises: limits in words, described annotations, flattened subscripts, letters outside the maths, bad alt blocks, glyphs the PDF font lacks |
+| `scripts/notation_lint.py` | flag notation compromises: limits in words, described annotations, flattened subscripts, letters outside the maths, bracket nesting out of order, bad alt blocks, glyphs the PDF font lacks |
 | `assets/toolkit/` | the build scripts and `notes.cls`, placed into a project by `init_project.py` |
 | `assets/templates/` | `contents.yaml`, an example lecture and drawing script, `.gitignore`, `package.json`, and the project's `AGENTS.md` and `CLAUDE.md` (instructions for coding agents) |
 | `references/transcribing.md` | reading originals, OneNote quirks, lectures and homework, pre-handover checks |
@@ -112,8 +112,10 @@ Follow the project's `CONVENTIONS.md`. The rules that matter most:
   in `$…$`, and `$$…$$` inside `::: eq`. Sums, products and integrals carry
   their limits; matrices and determinants are typeset; script letters are
   `\mathcal{}`; running indices italic, labels upright; real nested
-  subscripts (`x_{j}`, never `x\, j`); words in `\text{}`; no `\left(\right)`
-  round a bare fraction unless drawn; `\,` only after a comma in a subscript
+  subscripts (`x_{j}`, never `x\, j`); words in `\text{}`; grouping
+  brackets nested `\{ [ ( ) ] \}` from the inside out, whatever the
+  original draws (sets, intervals and derivative parentheses keep their
+  meaning); no `\left(\right)` round a bare fraction unless drawn; `\,` only after a comma in a subscript
   list, between adjacent fractions and before a differential; `{}` after an
   `\underbrace` followed by an operator; `\exp(…)` for an exponent carrying
   a fraction.

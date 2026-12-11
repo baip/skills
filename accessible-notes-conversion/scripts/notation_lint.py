@@ -26,6 +26,9 @@ PDF. This reads the Markdown and reports, with line numbers:
   warn     \\left( \\frac{a}{b} \\right) around a bare fraction: keep the
            brackets only if the original draws them
   warn     an upright running index (_{\\mathrm{i}}): indices are italic
+  warn     grouping brackets nested out of order: from the inside out they
+           are ( ), then [ ], then \\{ \\}, whatever the original draws.
+           Sets, intervals and derivative parentheses may be exceptions
   info     an "About this transcription" note or an [Original page N ends
            here.] marker, which are removed before a document is handed over
 
@@ -57,6 +60,56 @@ ANNOTATION = re.compile(r"\bthe original (?:strikes|braces|circles|underlines|"
                         r"|\b(?:struck|crossed) out\b", re.I)
 PAREN_FRAC = re.compile(r"\\left\(\\frac\{[^{}]{1,4}\}\{[^{}]{1,4}\}\\right\)")
 UPRIGHT_INDEX = re.compile(r"_\{\\mathrm\{[ijkln]\}\}")
+# grouping brackets, with any sizing command in front of them
+DELIM = re.compile(r"(\\(?:left|right|[bB]igg?[lr]?)\s*)?"
+                   r"(\\\{|\\\}|\\lbrace|\\rbrace|\(|\)|\[|\]|\.|\||\\\|)")
+OPENERS = {"(": "(", "[": "[", "\\{": "{", "\\lbrace": "{"}
+CLOSERS = {")": "(", "]": "[", "\\}": "{", "\\rbrace": "{"}
+WANT = {1: "(", 2: "[", 3: "{"}
+SET = re.compile(r"^\s*[^,{}()\[\]]*?_\{?[a-z]\}?\s*$")
+INTERVAL = re.compile(r"^\s*[-\w.\\]+\s*,\s*[-\w.\\]+\s*$")
+TOKEN = re.compile(r"^\s*\\?\w+\s*$")
+DERIVATIVE = re.compile(r"^\s*\\frac\{\\partial")
+
+
+def bracket_order(math):
+    """Pairs whose type does not match their depth: (offset, level, kind).
+
+    A pair's level is one more than the deepest pair inside it, so the
+    innermost pairs are level 1. A set in braces, an interval or a unit in
+    square brackets ([E]) and the parentheses of a derivative are not
+    reported, and a set, interval or unit does not count as a level for the
+    pairs round it. A label such as the (1) of y^{(1)} does count, so
+    S[U^{(1)}, V^{(1)}] is in order."""
+    bad, stack = [], []
+    for t in DELIM.finditer(math):
+        pre, d = t.group(1) or "", t.group(2)
+        if d in (".", "|", "\\|"):
+            if pre.startswith("\\left"):
+                stack.append([None, t, 0])
+            elif pre.startswith("\\right") and stack and stack[-1][0] is None:
+                _, o, h = stack.pop()
+                if stack:
+                    stack[-1][2] = max(stack[-1][2], h)
+            continue
+        if d == "[" and not pre and t.start() and math[t.start() - 1] == "\\":
+            continue
+        if d in OPENERS:
+            stack.append([OPENERS[d], t, 0])
+        elif d in CLOSERS and stack and stack[-1][0] is not None:
+            kind, o, h = stack.pop()
+            inner = math[o.end():t.start()]
+            if h == 0 and ((kind == "{" and SET.match(inner)) or
+                           (kind == "[" and INTERVAL.match(inner)) or
+                           (kind == "[" and TOKEN.match(inner))):
+                continue
+            level = h + 1
+            if not (kind == "(" and DERIVATIVE.match(inner)) and \
+                    WANT[min(level, 3)] != kind:
+                bad.append((o.start(), level, kind))
+            if stack:
+                stack[-1][2] = max(stack[-1][2], level)
+    return bad
 NOTE = re.compile(r"^## About this transcription", re.M)
 PAGE = re.compile(r"^\[Original page[^\]]*\]\{\.src\}", re.M)
 LATEXY = re.compile(r"\\[A-Za-z]|[_^{}$]")
@@ -124,6 +177,12 @@ def lint(path):
             text[max(0, m.start() - 20):m.end() + 50])
     for m in PAREN_FRAC.finditer(text):
         add("warn", m.start(), "brackets round a bare fraction", m.group(0))
+    for m in MATH.finditer(text):
+        for off, level, kind in bracket_order(m.group(0)):
+            add("warn", m.start() + off, "bracket nesting out of order: a "
+                "level-%d pair uses %s, wanted %s" % (level, kind,
+                                                      WANT[min(level, 3)]),
+                m.group(0)[off:off + 70])
     ups = list(UPRIGHT_INDEX.finditer(text))
     if ups:
         add("warn", ups[0].start(),
