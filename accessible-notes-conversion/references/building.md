@@ -227,7 +227,7 @@ together: `pdfversion=2.0, pdfstandard=ua-2`.
 | "text runs past the bottom of the page" warning | figures at the top of that page left less room than the display or kept block after them. Render the page: a few points is invisible, more reaches the running foot. Shorten a caption on the page, narrow a figure, or move the block |
 | "\tag not allowed in split environment" on the web | an old `mkweb.py`; update the toolkit |
 | "Figure ??" | a `[](#fig-…)` with no figure of that id. `md2tex.py` reports these |
-| a table's cells run together on the web | not a pipe table |
+| a table's cells run together on the web | a simple or multiline table, which MyST cannot read |
 
 ## Keeping the figure set honest
 

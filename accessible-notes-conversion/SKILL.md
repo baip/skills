@@ -128,7 +128,8 @@ Follow the project's `CONVENTIONS.md`. The rules that matter most:
 - **The PDF text font lacks some symbols** (⋮, ①, π, ′, ≪, ≫). Write them as
   mathematics (`$\vdots$`), and "state 1" for circled numbers. The build
   fails on any missing character.
-- **Tables**: pipe tables only, with a header row, no rules. Put a figure
+- **Tables**: pipe tables, with a header row, no rules. A table that
+  merges cells is a grid table instead (references/conventions.md). Put a figure
   before a long table, never straight after it. Keep tables narrow enough
   for the page (the build warns when one is too wide).
 - **Blocks**: `::: eq`, `::: problem`, `::: keep`, `::: flush`, `::: quote`,

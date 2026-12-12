@@ -239,7 +239,16 @@ symbols as mathematics, where the math font has them: `$\vdots$`, `$\pi$`,
 **Pipe tables, always.** MyST reads only pipe tables. Pandoc's other table
 syntaxes are parsed as paragraphs on the website, so the cells arrive run
 together while the page still builds and passes every check. `mkweb.py`
-reports any table that is not a pipe table and exits non-zero.
+reports any simple or multiline table and exits non-zero.
+
+A table that merges cells is the one exception: write it as a pandoc
+grid table, where a cell runs on across a row rule left blank. `md2tex.py`
+sets a cell spanning rows with `\multirow` and one spanning columns with
+`\multicolumn`, and `mkweb.py` hands the table to Sphinx as
+reStructuredText, which keeps the spans. In the tagged PDF each slot a
+merged cell covers is still its own cell, the first holding the content
+and the rest empty, since the tagging code sets no row span. Use a grid
+table only where the merge carries meaning.
 
 Pipe tables carry a header row. `md2tex.py` emits them as `longtable` with
 `\endhead`, which is what makes the tagging code mark header cells `/TH`.

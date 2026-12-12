@@ -186,6 +186,8 @@ class Report:
 
 
 REPORT = Report()
+# set when a table merges cells across rows, so the preamble loads multirow
+MULTIROW = set()
 
 # Every figure label defined in the document, and every cross-reference made
 # to one. They are compared at the end: a reference with no figure behind it
@@ -1435,6 +1437,38 @@ def table_to_tex(b):
         return [blocks_to_tex(cell[4]).replace("\n", " ").strip()
                 for cell in row[1]]
 
+    # A grid table can merge cells: pandoc gives each cell its row span and
+    # column span. The rows are laid out on the full grid of columns. A cell
+    # spanning rows is set with \multirow in its first row and left empty in
+    # the rows below it, and a cell spanning columns with \multicolumn. A
+    # pipe table has no spans, and its rows pass through unchanged.
+    def grid_rows(rows):
+        ncol, below, out = len(aligns), {}, []
+        for row in rows:
+            texts, cells, col, it = row_cells(row), [], 0, 0
+            while col < ncol:
+                if below.get(col, 0) > 0 or it >= len(row[1]):
+                    if below.get(col, 0) > 0:
+                        below[col] -= 1
+                    cells.append("")
+                    col += 1
+                    continue
+                cell, text = row[1][it], texts[it]
+                it += 1
+                rs, cs = cell[2], cell[3]
+                if rs > 1:
+                    MULTIROW.add(True)
+                    text = "\\multirow{%d}{*}{%s}" % (rs, text)
+                    for c in range(col, col + cs):
+                        below[c] = rs - 1
+                if cs > 1:
+                    a = aligns[col] if len(aligns[col]) == 1 else "l"
+                    text = "\\multicolumn{%d}{%s}{%s}" % (cs, a, text)
+                cells.append(text)
+                col += cs
+            out.append(cells)
+        return out
+
     # A table whose rows are too long for the page would run off its right
     # edge: longtable's l columns never wrap. Estimate each column's natural
     # width from its longest cell, in characters, and when the total will not
@@ -1491,8 +1525,7 @@ def table_to_tex(b):
     label = b["c"][0][0]
     pending = (r"\label{%s}" % label) if label else ""
     for body in bodies:
-        for row in body[3]:
-            cells = row_cells(row)
+        for cells in grid_rows(body[3]):
             if pending and cells:
                 cells[0] = pending + cells[0]
                 pending = ""
@@ -1600,6 +1633,7 @@ def convert(path):
     REPORT = Report()
     LABELS.clear()
     REFS.clear()
+    MULTIROW.clear()
 
     body = blocks_to_tex(doc["blocks"])
 
@@ -1616,6 +1650,11 @@ def convert(path):
         docheading=esc_text(docheading), subtitle=esc_text(subtitle),
         runningfoot=esc_text(runningfoot), pdftitle=esc_text(title),
         description=esc_text(description))
+    if MULTIROW:
+        # \\multirow, for a table cell merged across rows
+        head = re.sub(r"(\\documentclass\{[^{}]*\}\n)",
+                      lambda m: m.group(1) + "\\usepackage{multirow}\n",
+                      head, count=1)
     out = head + body + "\n\n\\end{document}\n"
     # The LaTeX goes beside the Markdown, in src/ for a lecture and in its
     # year folder for a homework set, so that a document's source,

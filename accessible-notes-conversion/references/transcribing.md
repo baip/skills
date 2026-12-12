@@ -98,7 +98,8 @@ in the closing notes so the author can check it.
 
 ## Tables
 
-Pipe tables with a header row. A column of vertical dots is `$\vdots$` in
+Pipe tables with a header row, or a grid table where cells are merged
+(references/conventions.md). A column of vertical dots is `$\vdots$` in
 each cell. An entry the original leaves blank or unreadable is an em dash,
 explained above the table.
 

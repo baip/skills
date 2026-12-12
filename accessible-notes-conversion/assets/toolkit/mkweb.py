@@ -196,16 +196,17 @@ def convert_images(text, labels):
     return IMG.sub(repl, text)
 
 
-# A dashed rule with gaps opens a pandoc simple or multiline table; a "+---+"
-# corner opens a grid table. MyST reads none of the three.
-NOT_MYST_TABLE = re.compile(r"^\s*(?:-{3,}(?:\s+-{3,})+|\+-{3,}\+)\s*$", re.M)
+# A dashed rule with gaps opens a pandoc simple or multiline table. MyST
+# reads neither. A grid table, opened by a "+---+" corner, is not read by
+# MyST either, but convert_tables hands it to Sphinx as reStructuredText.
+NOT_MYST_TABLE = re.compile(r"^\s*-{3,}(?:\s+-{3,})+\s*$", re.M)
 
 
 def check_tables(stem, body):
     """Warn about a table MyST will print as running text.
 
-    Pandoc has four table syntaxes and MyST reads only the pipe one. The
-    others are not rejected, they are parsed as paragraphs, so the cells come
+    Pandoc has four table syntaxes and MyST reads only the pipe one. A grid
+    table is converted below. The other two are not rejected, they are parsed as paragraphs, so the cells come
     out run together in a block of prose and the page still builds and still
     passes every check. That is how the generalized-work table sat broken on
     the website without anything saying so.
@@ -218,6 +219,31 @@ def check_tables(stem, body):
 
 
 TABLE_CAPTION = re.compile(r"^Table:\s+(.*?)\s*(?:\{#(tbl-[\w-]+)\})?\s*$")
+
+
+GRID_TOP = re.compile(r"^\+-[-+]*\+\s*$")
+
+
+def grid_table_rst(table, caption, ident):
+    """A grid table and its caption as a reStructuredText table directive.
+
+    A grid table is the one table syntax that can merge cells, and MyST
+    cannot read it. reStructuredText has the same grid tables, merged cells
+    included, so pandoc writes the table and its caption as a table
+    directive, with the mathematics as math roles, and the block goes to
+    Sphinx inside an eval-rst fence. The identifier becomes the directive's
+    :name:, as in a pipe table's MyST directive, so numfig numbers it and a
+    [](#tbl-…) link resolves.
+    """
+    src = "\n".join(table)
+    if caption:
+        src += "\n\nTable: " + caption
+    rst = subprocess.run(["pandoc", "-f", "markdown", "-t", "rst",
+                          "--wrap=none"], input=src, capture_output=True,
+                         text=True, check=True).stdout.rstrip("\n").split("\n")
+    if ident and rst and rst[0].startswith(".. table::"):
+        rst.insert(1, "   :name: %s" % ident)
+    return ["```{eval-rst}"] + rst + ["```"]
 
 
 def convert_tables(text, labels):
@@ -234,6 +260,20 @@ def convert_tables(text, labels):
     """
     lines, out, i = text.split("\n"), [], 0
     while i < len(lines):
+        if GRID_TOP.match(lines[i]) and not (out and out[-1].strip()):
+            j = i + 1
+            while j < len(lines) and lines[j][:1] in ("|", "+"):
+                j += 1
+            k = j
+            while k < len(lines) and not lines[k].strip():
+                k += 1
+            m = TABLE_CAPTION.match(lines[k]) if k < len(lines) else None
+            caption, ident = (m.group(1), m.group(2)) if m else (None, None)
+            if ident:
+                labels.add(ident)
+            out += grid_table_rst(lines[i:j], caption, ident)
+            i = k + 1 if m else j
+            continue
         if not lines[i].startswith("|") or (out and out[-1].startswith("|")):
             out.append(lines[i])
             i += 1
