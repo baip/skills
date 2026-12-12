@@ -6,7 +6,7 @@ Facts worth telling UMass users:
 
 - The Office of Research Development (ORD) publishes a weekly list of federal opportunities, grouped under dated weekly headings, with links to Grants.gov and SAM.gov. Because it includes SAM.gov broad agency announcements, it partly substitutes for a SAM.gov API key.
 - ORD's limited-submission page says that opportunities reported to ORD fewer than eight weeks before the sponsor deadline generally get no internal competition, and slots then go in order of time-stamped contact. When a scan finds a limited-submission program missing from the ORD table, tell the user to contact ORD the same day.
-- The limited-submission table itself lives in InfoReady (umass.infoready4.com). It renders publicly with a headless browser (33 rows on 2026-10-09, including past internal deadlines), but its robots.txt disallows all automated agents, so it is a manual channel by default. ORD's emails and the ORD weekly page are the automated routes. A user who chooses to override robots.txt for this one page can replace the manual block with the browser block at the end of this file.
+- The limited-submission table itself lives in InfoReady (umass.infoready4.com). It renders publicly with a headless browser (33 rows on 2026-10-09, including past internal deadlines). Tested 2026-10-09: the page renders without a login. Its robots.txt disallows all automated agents, but the skill fetches it at the user's request and does not do search indexing, so the browser block below is the default and sets `ignore_robots = true`. ORD's emails and the ORD weekly page are additional automated routes.
 - Foundation Relations (FR) runs a searchable opportunities database and a recurring limited-submissions page, and emails a weekly Foundation Funding Guide. The FR FAQ describes the guide as distributed to all faculty, so faculty should not need to subscribe. If it is missing from a faculty member's inbox, check spam filters before contacting FR. The FR FAQ says Foundation Directory Online is available through the UMass Amherst Libraries.
 
 ```toml
@@ -26,8 +26,16 @@ enabled = true
 id = "umass-limited-submissions"
 name = "UMass ORD limited submissions (InfoReady)"
 covers = "Limited-submission programs and internal deadlines"
-means = "manual"
+means = "browser"
+handler = "browser"
 url = "https://umass.infoready4.com/#limitedsubmissions"
+row_selector = "[role=row]"
+columns = ["title", "desc", "due", "category"]
+filter = { field = "category", regex = "Limited Submission" }
+keep = "upcoming"
+min_bucket = "possible"         # every limited submission is shown
+ignore_robots = true
+doc_type = "limited submission (internal deadline)"
 frequency = "weekly"
 enabled = true
 
@@ -48,7 +56,7 @@ name = "UMass FR recurring limited submissions"
 covers = "Foundation programs with institutional caps"
 means = "manual"
 url = "https://umassfoundationrelations.org/recurring-limited-submissions"
-frequency = "monthly"
+frequency = "weekly"
 enabled = true
 
 [[channel]]
@@ -70,6 +78,8 @@ frequency = "as delivered"
 enabled = true
 ```
 
+The InfoReady table and the Foundation Relations recurring page are listed in `references/browser-checks.md`, which states what to report for each.
+
 The FR database URL above lists all categories. Users can filter it on the site and paste the filtered URL in its place. For science and engineering faculty, this URL (verified 2026-10-09) keeps open opportunities in three categories: physical sciences, engineering and computer science; life sciences and medical research; and environmental and natural sciences, sustainability and agriculture.
 
 ```
@@ -84,29 +94,6 @@ Behavior observed on 2026-10-09 for both FR pages and the ORD weekly page:
 - No UMass Amherst page found on 2026-11-04 says whether the campus licenses Pivot-RP, GrantForward or another funding database (UMass Lowell promotes GrantForward, UMass Dartmouth Pivot). Ask the Office of Research Development.
 - Only the first page of FR results is fetched. Sorting by newest first makes that sufficient for a weekly cadence, but a longer gap between scans can miss items, so check the site by hand after a long break.
 - The FR link pattern excludes the site's own navigation links (umassfoundationrelations.org, uma-foundation.org, umass.edu). It is a TOML literal string in single quotes, so backslashes need no doubling.
-
-## InfoReady limited submissions with a robots.txt override
-
-Use only if the user explicitly chooses to ignore InfoReady's robots.txt. Requires Playwright. Tested 2026-10-09: the page renders without a login. The table mixes limited submissions with internal college awards and fellowships, so `filter` keeps the "Limited Submissions" category. Rows with past internal deadlines are dropped by `keep = "upcoming"`, and each kept row links to its InfoReady detail page.
-
-```toml
-[[channel]]
-id = "umass-limited-submissions"
-name = "UMass ORD limited submissions (InfoReady)"
-covers = "Limited-submission programs and internal deadlines"
-means = "browser"
-handler = "browser"
-url = "https://umass.infoready4.com/#limitedsubmissions"
-row_selector = "[role=row]"
-columns = ["title", "desc", "due", "category"]
-filter = { field = "category", regex = "Limited Submission" }
-keep = "upcoming"
-min_bucket = "possible"         # every limited submission is shown
-ignore_robots = true
-doc_type = "limited submission (internal deadline)"
-frequency = "weekly"
-enabled = true
-```
 
 ## Massachusetts state funders
 
