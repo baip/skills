@@ -1115,6 +1115,8 @@ def inline_text(inls, ctx, pdfstring=False):
             out.append(n["c"][1])
         elif t == "LineBreak":
             out.append(r"\\" + "\n")
+        elif t == "Image":
+            out.append(inline_image(n))
         else:
             REPORT.add("unhandled inline", t, plain_string(inls)[:70])
         i += 1
@@ -1326,6 +1328,32 @@ def figure_path(src):
     return str(rel.with_suffix(".pdf")).replace("\\", "/")
 
 
+def inline_image(n):
+    """An image inside a line or a table cell, not a numbered figure: a small
+    drawing such as the picture of a diagram in a table row. Its alt text is
+    the bracketed text, or an alt attribute; its size is the width attribute,
+    or else the SVG's own width, in pixels at 96 dpi."""
+    attr, alt_inls, target = n["c"][0], n["c"][1], n["c"][2]
+    kv = dict(attr[2])
+    alt_text = kv.get("alt") or plain_string(alt_inls)
+    if not alt_text:
+        REPORT.add("image without alt text", target[0], "")
+    px = None
+    try:
+        px = float(re.sub(r"[^0-9.]", "", kv["width"]))
+    except (KeyError, ValueError):
+        svg = (DOC_DIR / target[0]).resolve()
+        try:
+            m = re.search(r'viewBox="[-0-9.]+ [-0-9.]+ ([0-9.]+)',
+                          svg.read_text(encoding="utf-8"))
+            px = float(m.group(1)) if m else None
+        except OSError:
+            px = None
+    size = "width=%.2fin" % min((px or 96.0) / 96.0, 5.6)
+    return r"\raisebox{-0.4\height}{\includegraphics[%s,alt={%s}]{%s}}" % (
+        size, esc_text(alt_text), figure_path(target[0]))
+
+
 def figure_to_tex(b):
     caption_blocks = b["c"][1][1]
     body = b["c"][2]
@@ -1412,9 +1440,14 @@ def table_to_tex(b):
     # width from its longest cell, in characters, and when the total will not
     # fit, let the widest left-aligned column of plain text wrap in a p{}
     # column, as wide as the room left and no wider than it needs. Mathematics
-    # cannot wrap there, so a column holding any is never chosen, and its
-    # characters count for less, since much of a formula's source is markup.
+    # and pictures cannot wrap there, so a column holding either is never
+    # chosen. A formula's characters count for less, since much of its source
+    # is markup, and a picture counts as its width.
     def visible_len(tex):
+        if "\\includegraphics" in tex:
+            # a picture: its width in inches, as characters of body text
+            m = re.search(r"width=([0-9.]+)in", tex)
+            return (float(m.group(1)) if m else 1.0) * 14.0
         math = sum(len(m) for m in re.findall(r"\$[^$]*\$", tex))
         t = re.sub(r"\$[^$]*\$", "", tex)
         t = re.sub(r"\\(?:label|theadcell)\{[^{}]*\}", "", t)
@@ -1429,7 +1462,7 @@ def table_to_tex(b):
     for cells in rows:
         for i, c in enumerate(cells[:len(widths)]):
             widths[i] = max(widths[i], visible_len(c))
-            has_math[i] = has_math[i] or "$" in c
+            has_math[i] = has_math[i] or "$" in c or "\\includegraphics" in c
     PER_LINE = 92          # characters of body text in \linewidth
     GAP = 0.022            # one \hspace{1.6em} column gap, in \linewidth
     budget = 1.0 - GAP * (len(aligns) - 1)
