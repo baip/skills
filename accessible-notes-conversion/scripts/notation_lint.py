@@ -68,7 +68,7 @@ CLOSERS = {")": "(", "]": "[", "\\}": "{", "\\rbrace": "{"}
 WANT = {1: "(", 2: "[", 3: "{"}
 SET = re.compile(r"^\s*[^,{}()\[\]]*?_\{?[a-z]\}?\s*$")
 INTERVAL = re.compile(r"^\s*[-\w.\\]+\s*,\s*[-\w.\\]+\s*$")
-TOKEN = re.compile(r"^\s*\\?\w+\s*$")
+TOKEN = re.compile(r"^\s*(?:\\?\w+|\\mathrm\{[^{}]*\})\s*$")
 DERIVATIVE = re.compile(r"^\s*\\frac\{\\partial")
 
 

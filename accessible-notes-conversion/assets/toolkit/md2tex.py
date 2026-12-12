@@ -1403,12 +1403,49 @@ def table_to_tex(b):
         aligns.append({"AlignRight": "r", "AlignCenter": "c"}.get(a, "l"))
     # no vertical rules: \hline and the booktabs rules both break the
     # tagging code, so the table is set open, with the header in bold sans
-    colfmt = "@{}" + " ".join(a + "@{\\hspace{1.6em}}" for a in aligns[:-1]) \
-        + aligns[-1] + "@{}"
-
     def row_cells(row):
         return [blocks_to_tex(cell[4]).replace("\n", " ").strip()
                 for cell in row[1]]
+
+    # A table whose rows are too long for the page would run off its right
+    # edge: longtable's l columns never wrap. Estimate each column's natural
+    # width from its longest cell, in characters, and when the total will not
+    # fit, let the widest left-aligned column of plain text wrap in a p{}
+    # column, as wide as the room left and no wider than it needs. Mathematics
+    # cannot wrap there, so a column holding any is never chosen, and its
+    # characters count for less, since much of a formula's source is markup.
+    def visible_len(tex):
+        math = sum(len(m) for m in re.findall(r"\$[^$]*\$", tex))
+        t = re.sub(r"\$[^$]*\$", "", tex)
+        t = re.sub(r"\\(?:label|theadcell)\{[^{}]*\}", "", t)
+        t = re.sub(r"\\[A-Za-z]+\*?", "", t)
+        return len(re.sub(r"[{}^_\\]", "", t)) + 0.35 * math
+
+    rows = [row_cells(r) for r in head[1]]
+    for body in bodies:
+        rows += [row_cells(r) for r in body[3]]
+    widths = [0.0] * len(aligns)
+    has_math = [False] * len(aligns)
+    for cells in rows:
+        for i, c in enumerate(cells[:len(widths)]):
+            widths[i] = max(widths[i], visible_len(c))
+            has_math[i] = has_math[i] or "$" in c
+    PER_LINE = 92          # characters of body text in \linewidth
+    GAP = 0.022            # one \hspace{1.6em} column gap, in \linewidth
+    budget = 1.0 - GAP * (len(aligns) - 1)
+    if sum(widths) > PER_LINE * budget:
+        # only a column long enough to be worth wrapping
+        lefts = [i for i, a in enumerate(aligns) if a == "l" and not has_math[i]
+                 and widths[i] > 0.3 * PER_LINE]
+        if lefts:
+            k = max(lefts, key=lambda i: widths[i])
+            rest = sum(w for i, w in enumerate(widths) if i != k) / PER_LINE
+            frac = min(widths[k] / PER_LINE, max(0.25, budget - rest))
+            # ragged right, since a justified narrow column opens wide gaps
+            aligns[k] = (">{\\raggedright\\arraybackslash}p{%.3f\\linewidth}"
+                         % frac)
+    colfmt = "@{}" + " ".join(a + "@{\\hspace{1.6em}}" for a in aligns[:-1]) \
+        + aligns[-1] + "@{}"
 
     out = ["\\begin{longtable}{%s}" % colfmt]
     for row in head[1]:
