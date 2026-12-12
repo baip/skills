@@ -5,7 +5,7 @@
   python3 prune_sessions.py WIKI --agent claude --hours 48  # one agent only, a different age
   python3 prune_sessions.py WIKI --interactive               # also interactive and app sessions in the wiki
   python3 prune_sessions.py WIKI --headless                  # also headless sessions with any other prompt
-  python3 prune_sessions.py WIKI -v                         # list each session (-vv: with first and last prompt)
+  python3 prune_sessions.py WIKI -v                         # list each session (-vv: with its name and first and last prompt)
   python3 prune_sessions.py WIKI --delete                   # delete them
 
 A loop session is selected only if all of these hold:
@@ -73,9 +73,9 @@ def newest_mtime(paths):
 
 
 class Session:
-    def __init__(self, agent, kind, sid, cwd, last, threads, paths, delete_ids=(), transcript=None):
+    def __init__(self, agent, kind, sid, cwd, last, threads, paths, delete_ids=(), transcript=None, name=None):
         self.agent, self.kind, self.sid, self.cwd, self.last = agent, kind, sid, cwd, last
-        self.transcript = transcript
+        self.transcript, self.name = transcript, name
         self.threads, self.paths, self.delete_ids = threads, list(paths), list(delete_ids)
 
 
@@ -156,7 +156,9 @@ def codex_sessions(in_wiki, interactive=False, headless=False):
     if not dbp.exists():
         return []
     db = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True)
-    rows = db.execute("select id, rollout_path, updated_at, source, cwd, first_user_message from threads").fetchall()
+    cols = {r[1] for r in db.execute("pragma table_info(threads)")}
+    rows = db.execute("select id, rollout_path, updated_at, source, cwd, first_user_message"
+                      + (", name" if "name" in cols else ", null") + " from threads").fetchall()
     info = {r[0]: r for r in rows}
     children, parent_of = {}, {}
     for parent, child in db.execute("select parent_thread_id, child_thread_id from thread_spawn_edges"):
@@ -183,7 +185,7 @@ def codex_sessions(in_wiki, interactive=False, headless=False):
         return out + [tid]
 
     out = []
-    for tid, _, _, source, cwd, msg in rows:
+    for tid, _, _, source, cwd, msg, name in rows:
         if not in_wiki(cwd):
             continue
         if source.startswith("{"):          # subagent or auto-review thread: deleted with its session, if it has one
@@ -199,7 +201,7 @@ def codex_sessions(in_wiki, interactive=False, headless=False):
         ids = tree(tid)
         paths = [p for i in ids if info[i][1] for p in (info[i][1], info[i][1] + ".zst") if Path(p).exists()]
         out.append(Session("codex", kind, tid, cwd, max(info[i][2] for i in ids), len(ids), paths, ids,
-                           transcript=info[tid][1]))
+                           transcript=info[tid][1], name=name or None))
     return out
 
 
@@ -263,6 +265,28 @@ def claude_prompts(path):
     except OSError:
         pass
     return first, last
+
+
+def claude_name(path):
+    """(name, generated) of a Claude Code session: the last name set with /rename or --name ("custom-title"), else
+    the last title Claude Code generated ("ai-title", generated=True), else (None, False)."""
+    custom = ai = None
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if '"custom-title"' not in line and '"ai-title"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "custom-title" and d.get("customTitle"):
+                    custom = d["customTitle"]
+                elif d.get("type") == "ai-title" and d.get("aiTitle"):
+                    ai = d["aiTitle"]
+    except OSError:
+        pass
+    return (custom, False) if custom else (ai, True) if ai else (None, False)
 
 
 def open_claude_sessions(home):
@@ -331,7 +355,7 @@ def main(argv=None):
                     help="also select headless sessions in the wikis whose first prompt is not the loop's")
     ap.add_argument("--delete", action="store_true", help="delete; without it, only list what would be deleted")
     ap.add_argument("-v", "--verbose", action="count", default=0,
-                    help="list every session, not only the totals; -vv also shows its first and last prompt")
+                    help="list every session, not only the totals; -vv also shows its name and first and last prompt")
     a = ap.parse_args(argv)
 
     roots = [os.path.realpath(os.path.expanduser(w)) for w in a.wiki]
@@ -371,6 +395,8 @@ def main(argv=None):
             t = time.strftime("%Y-%m-%d %H:%M", time.localtime(s.last))
             print(f"  {s.agent:6s} {s.kind:11s} {s.sid}  last write {t}  {s.threads:4d} threads  {s.cwd}")
             if a.verbose > 1:
+                name, generated = (s.name, False) if s.agent == "codex" else claude_name(s.transcript)
+                print(f"      name: {' '.join(name.split())[:120] + (' (generated title)' if generated else '') if name else '(none)'}")
                 first, last = (codex_prompts if s.agent == "codex" else claude_prompts)(s.transcript)
                 for label, text in (("first", first), ("last", last)):
                     print(f"      {label} prompt: {' '.join((text or '(none)').split())[:120]}")

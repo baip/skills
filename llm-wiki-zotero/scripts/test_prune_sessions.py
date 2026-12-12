@@ -194,6 +194,35 @@ class Prune(unittest.TestCase):
         self.assertNotIn("AGENTS.md", out)
         self.assertNotIn("task-notification", out)
 
+    def test_names(self):
+        db = sqlite3.connect(self.codex / "state_5.sqlite")
+        db.execute("alter table threads add column name text")
+        db.execute("update threads set name = 'Batch 7 reading' where id = 'loop'")
+        db.commit()
+        db.close()
+        def append(path, *entries):          # keep the file's age, which decides whether it is selected
+            st = path.stat()
+            with open(path, "a") as f:
+                for e in entries:
+                    f.write(json.dumps(e) + "\n")
+            os.utime(path, (st.st_atime, st.st_mtime))
+        append(self.claude / "projects" / "-wiki" / "c-loop.jsonl",
+               {"type": "ai-title", "aiTitle": "Old generated title"},
+               {"type": "custom-title", "customTitle": "My loop"},
+               {"type": "ai-title", "aiTitle": "Newer generated title"})
+        append(next((self.claude / "projects").rglob("c-start.jsonl")),
+               {"type": "ai-title", "aiTitle": "Ingest the collection"})
+        _, out = self.run_prune("-vv")
+        self.assertIn("name: Batch 7 reading", out)                               # codex threads.name
+        self.assertIn("name: My loop\n", out)                                     # set name beats generated title
+        self.assertIn("name: Ingest the collection (generated title)", out)
+        _, out = self.run_prune("-v")
+        self.assertNotIn("name:", out)
+
+    def test_names_without_name_column(self):
+        _, out = self.run_prune("-vv")
+        self.assertIn("name: (none)", out)
+
 
 if __name__ == "__main__":
     unittest.main()
