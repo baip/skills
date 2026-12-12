@@ -4,11 +4,13 @@ Covers every channel with `means = "email"` or `means = "alert"`. These are ofte
 
 ## Tools
 
-Use whichever email tool is available: an app connector or an email MCP (Model Context Protocol) server for Gmail, Outlook or Microsoft 365. If your agent loads tools on demand, search its tool list first. If none is available, ask the user to connect their email provider: in a Claude app, through its connectors, and in a coding agent, by adding an email MCP server as "Connecting email" in `references/agents.md` describes. Until then, list the email and alert channels under Coverage notes as not checked. Do not ask the user to paste newsletters unless they offer.
+Use whichever email tool is available: an app connector or an email MCP (Model Context Protocol) server for Gmail, Outlook or Microsoft 365. If your agent loads tools on demand, search its tool list first. If none is available, ask the user to connect their email provider, through the agent's email connector or by adding an email MCP server, as "Connecting email" in `references/agents.md` describes. Until then, list the email and alert channels under Coverage notes as not checked. Do not ask the user to paste newsletters unless they offer.
 
 The sweep is read-only. Never reply, forward, label, archive, mark read, or delete. Drafts (for example to a program officer or the research office) are allowed only when the user asks, and they stay unsent.
 
 ## Queries
+
+This sweep searches all mail. Do not add `in:inbox` or any other inbox-only restriction. Saved-search alerts such as Simpler.Grants.gov alerts are typically filtered out of the inbox, so an inbox-only sweep misses them.
 
 Build the sender list from the enabled email and alert channels. A sender entry can be a full address or a bare domain (for example `nsf.gov`), and both work inside Gmail's `from:(...)` operator.
 

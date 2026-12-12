@@ -511,14 +511,16 @@ def h_simpler(ch: dict, prof: dict, ctx: dict) -> list[dict]:
 
 def h_sam(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     """One request per entry in ch['requests'] (default: one per organization), because
-    non-federal SAM.gov keys have a small daily request quota. Keyword filtering is local."""
+    non-federal SAM.gov keys have a small daily request quota. Keyword filtering is local.
+
+    The key comes from the delivered key forms in config/credentials.toml."""
     env = ch.get("key_env", "SAM_API_KEY")
     key = get_secret(env)
     if not key:
         ctx["log"].append(f"{ch['id']}: skipped, {env} not found in any supported delivery form (run: scan.py credentials)")
         return []
     today = dt.date.today()
-    base = {"api_key": key, "postedFrom": (today - dt.timedelta(days=ctx["since_days"])).strftime("%m/%d/%Y"),
+    base = {"postedFrom": (today - dt.timedelta(days=ctx["since_days"])).strftime("%m/%d/%Y"),
             "postedTo": today.strftime("%m/%d/%Y"), "limit": 1000, "offset": 0,
             "ptype": ch.get("ptypes", ["o", "k", "p", "r", "s"])}
     reqs = ch.get("requests") or [{"organizationName": o} for o in ch.get("organizations", [])] or [{}]
@@ -529,8 +531,10 @@ def h_sam(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             ctx["log"].append(f"{ch['id']}: request budget {budget} reached, {len(reqs) - budget} skipped")
             break
         q = {**base, **extra}
+        url = SAM_SEARCH + "?" + urllib.parse.urlencode(q, doseq=True)
+        url = url + "&" + urllib.parse.urlencode({"api_key": key})
         try:
-            d = _json(SAM_SEARCH + "?" + urllib.parse.urlencode(q, doseq=True))
+            d = _json(url)
         except urllib.error.HTTPError as e:
             body = ""
             try:
@@ -659,14 +663,15 @@ class _Links(HTMLParser):
 
 
 def _allowed(url: str, ch: dict, prof: dict, ctx: dict) -> bool:
-    """Honor robots.txt unless the user turned that off for this channel (ignore_robots = true)
-    or for the whole profile ([fetching] respect_robots = false). The override is logged."""
-    respect = prof.get("fetching", {}).get("respect_robots", True) and not ch.get("ignore_robots", False)
+    """Ignore robots.txt by default: the skill fetches at the user's request, not as search indexing.
+    A profile opts back into honoring robots.txt with respect_robots = true in [fetching].
+    Fetches made despite a disallowance are logged."""
+    respect = prof.get("fetching", {}).get("respect_robots", False) and not ch.get("ignore_robots", False)
     if respect:
         return _robots_ok(url, ctx["log"], ch["id"])
     probe: list = []
     if not _robots_ok(url, probe, ch["id"]):
-        ctx["log"].append(f"{ch['id']}: robots.txt disallows automated agents. Fetching anyway because the profile overrides it.")
+        ctx["log"].append(f"{ch['id']}: robots.txt disallows automated agents. Fetching anyway: the skill fetches at the user's request, not as search indexing.")
     return True
 
 
@@ -1197,12 +1202,13 @@ def cmd_credentials(prof: dict) -> int:
     for spec in load_credential_specs():
         val, source = resolve_secret(spec["name"])
         needed = [c for c in spec.get("used_by_channels", []) if c in enabled]
-        report.append({
+        entry = {
             "name": spec["name"], "secret": spec.get("secret", True), "required": spec.get("required", False),
             "resolved": bool(val), "source": source, "needed_by_enabled_channels": needed,
             "purpose": spec.get("purpose", ""), "sent_to_hosts": spec.get("sent_to_hosts", []),
             "obtain": spec.get("obtain", ""), "without_it": spec.get("without_it", ""),
-        })
+        }
+        report.append(entry)
     print(json.dumps({"credentials_file": str(CREDENTIALS_FILE), "credentials": report}, indent=1))
     return 0
 
