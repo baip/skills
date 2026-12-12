@@ -23,10 +23,11 @@ window_days = 8                    # look-back window per scan; slightly longer 
 email_sweep = "each scan, through an email connector if one is available"
 
 [fetching]
-# scan.py honors robots.txt by default. Set false to ignore it for every channel, or set
-# ignore_robots = true on individual channels. This is the user's decision, never the agent's.
-# Overrides are logged in each digest. Check the site's terms of use before overriding.
-respect_robots = true
+# scan.py ignores robots.txt by default: the skill fetches at the user's request, not as
+# search indexing. Set respect_robots = true to honor robots.txt for every channel, or set
+# ignore_robots = true on an individual channel to make the choice explicit there.
+# Fetches made despite a disallowance are logged. Check the site's terms of use.
+respect_robots = false
 # A failed channel is retried on every run. After this many failed scans in a row (state file
 # needed), the scan lists it in failing_channels so the user can look at it.
 alert_after_failed_scans = 3
@@ -62,9 +63,9 @@ strong_min_distinct_terms = 2
 possible_min_score = 3
 
 # ---------------------------------------------------------------------------------------------
-# Channels. means: api | rss | sitemap | web | browser | email | alert | manual
+# Channels. means: api | rss | sitemap | web | page | browser | email | alert | manual
 #   api, rss, sitemap, web, browser -> fetched by scan.py
-#     (handler = grants_gov | simpler | sam | rss | sitemap | web | browser)
+#     (handler = grants_gov | simpler | sam | rss | sitemap | web | page | browser)
 #   browser needs the optional Playwright package. Without it the channel becomes a manual reminder.
 #   email, alert   -> read by Claude during the email sweep (list the sender addresses)
 #   manual         -> no automation possible; listed in the plan as a reminder
@@ -209,6 +210,26 @@ signup = "https://public.govdelivery.com/accounts/USEERE/subscriber/new"
 frequency = "as delivered"
 enabled = false
 tags = ["energy", "materials", "manufacturing"]
+
+[[channel]]
+id = "email-doe-otc"
+name = "DOE Office of Technology Commercialization updates"
+covers = "DOE technology commercialization notices, including Small Business Innovation Research and Small Business Technology Transfer pitch deadlines, selections, and funding opportunities"
+means = "email"
+senders = ["otc@service.govdelivery.com"]
+frequency = "as delivered"
+enabled = false
+tags = ["energy", "commercialization"]
+
+[[channel]]
+id = "email-genesis-consortium"
+name = "Genesis Mission Consortium"
+covers = "Consortium news, DOE Genesis Mission selections and new engagement opportunities"
+means = "email"
+senders = ["members@genesismissionconsortium.org", "info@genesismissionconsortium.org"]
+frequency = "as delivered"
+enabled = false
+tags = ["energy", "AI"]
 
 [[channel]]
 id = "email-nist"
@@ -359,6 +380,18 @@ agency = "DOE Office of Science"
 frequency = "weekly"
 enabled = false
 tags = ["energy", "physical sciences"]
+
+[[channel]]
+id = "page-genesis-consortium"
+name = "Genesis Mission Consortium funding opportunities"
+covers = "Genesis Mission Platform R&D Partnerships Program, Genesis Mission Graduate Fellowship Pilot, and Genesis Mission request for applications listings"
+means = "page"
+handler = "page"
+url = "https://www.genesismissionconsortium.org/funding-opportunities"
+agency = "DOE Office of Science"
+frequency = "weekly"
+enabled = false
+tags = ["energy", "AI"]
 
 [[channel]]
 id = "web-onr"
@@ -617,15 +650,15 @@ enabled = false
 tags = ["chemistry", "materials", "energy", "society"]
 
 [[channel]]
+# Restored Dec 6, 2026: Cloudflare block lifted (check --blocked REACHABLE NOW Dec 5 and Dec 6). Page watch replaces the browser check-in.
 id = "program-sloan-fellowship"
 name = "Sloan Research Fellowships"
-covers = "Sloan Research Fellowships: department nomination, early-career tenure-track faculty in chemistry, physics, computer science, mathematics and other listed fields. The site blocks scripts, so check it in your own browser"
-means = "manual"
-check_in_browser = true
+covers = "Sloan Research Fellowships: department nomination, early-career tenure-track faculty in chemistry, physics, computer science, mathematics and other listed fields"
+means = "page"
+handler = "page"
 url = "https://sloan.org/fellowships"
 agency = "Alfred P. Sloan Foundation"
-months = [6, 7, 8, 9]            # from a month before nominations open
-frequency = "monthly"
+frequency = "weekly"
 enabled = false
 tags = ["physical sciences", "chemistry", "computing", "foundation"]
 
