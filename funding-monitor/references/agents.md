@@ -8,7 +8,7 @@ Read this before the first command on an agent other than the Claude apps, when 
 2. **Outbound HTTPS** from the process that runs scan.py, to the funding sites in the profile (Grants.gov, NSF, NIH, SAM.gov, DOE, DARPA, the institution's pages).
 3. **Writing files** in the working folder (normally `~/funding-monitor`, holding `out/` and `state.json`), and in `~/.config/funding-monitor/` only when the profile is created or the user asks to change it. See "Paths used in commands" in SKILL.md.
 4. **Reading the optional keys** (see "Keys" below and `references/api-keys.md`).
-5. **Optional:** Playwright and its Chromium for `browser` channels. Without them, scan.py logs a manual-check fallback and the agent checks the page with its own browser tool (Scan step 4 in SKILL.md).
+5. **Optional:** Playwright and its Chromium for `browser` channels. Without them, scan.py hands those channels to the agent (`agent_checks`, kind `browse`), and the agent checks each page with its own browser tool (Scan step 4 in SKILL.md).
 6. **An email tool** for the email sweep (see "Connecting email").
 7. **Fetching a web page** for triage and manual channels.
 
@@ -23,8 +23,8 @@ This skill names capabilities, not tools. Use whatever your agent calls them.
 | Memory | a memory tool or memory server | draft keywords from the user's faculty page or papers instead, and treat the profile as the only durable record |
 | Ask the user | the agent's prompt or question tool, or plain text | in an unattended run, follow "Unattended runs" |
 | Send a file | the agent's attachment or file-sending tool | give the file's full path |
-| Drive a browser (agent's own) | Playwright through scan.py for JavaScript pages that embed no readable data (`embedded_json` is tried first); the agent's own browser tool when scan.py cannot render | list the page as not checked in Coverage notes |
-| Drive a browser (user's own) | a browser tool in the user's own browser for `check_in_browser` and blocked pages | the page becomes a manual reminder with its link |
+| Drive a browser (agent's own) | Playwright through scan.py for JavaScript pages that embed no readable data (`embedded_json` is tried first); the agent's own browser tool for `agent_checks` of kind `browse` | list the page as not checked in Coverage notes |
+| Drive a browser (user's own) | a browser tool in the user's own browser for `check_in_browser` and blocked pages, never for `user_checks` | the page is listed under "Check in your own browser" with its link |
 | Schedule a reminder | the agent's scheduled tasks, routines or reminders, or cron on the user's machine | give the user the date each blocked channel's reminder should start, a month before its window opens, so they can set their own ("2a" in `references/setup.md`) |
 
 ## Telling a blocked network from a quiet week
@@ -163,6 +163,6 @@ A scheduled or non-interactive run (cron, `codex exec`, `opencode run`, a schedu
 - Do not change the profile, memory, subscriptions or keys. Put suggested changes in the digest for the user to approve.
 - You may run `scan.py --profile <profile> check --blocked` in the first month of a browser check-in's reminder period. Report a `REACHABLE NOW` channel in Coverage notes as a suggestion to restore it, and leave the profile as it is.
 - Put due browser check-ins (`manual_reminders` with `check_in_browser`) and every channel in `refused_channels` first in the digest, under "Check in your own browser", each with its link, so the user sees them with or before the results. If the run's results are delivered as a message, send these reminders in the same message or just before it.
-- A `browser` channel that fell back to manual is checked with the agent's browser tool in unattended runs too (Scan step 4 in SKILL.md). Only list one as a reminder when the agent has no browser tool and Playwright cannot be installed.
+- Work through `agent_checks` in unattended runs too (Scan step 4 in SKILL.md): read the saved text of each kind `read` entry, and check each kind `browse` entry with the agent's own browser tool. Only list a `browse` entry as not checked when the agent has no browser tool and Playwright cannot be installed. List `user_checks` with the other reminders under "Check in your own browser"; never check those with the agent's own tool.
 - For a channel in `refused_channels` or `failing_channels`, suggest the fix in Coverage notes (a browser check-in for a refusal, a look in the user's own browser for repeated failures) and leave the profile as it is.
 - Never send email. Leave drafts only if the user asked for them.

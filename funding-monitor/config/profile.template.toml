@@ -66,7 +66,10 @@ possible_min_score = 3
 # Channels. means: api | rss | sitemap | web | page | browser | email | alert | manual
 #   api, rss, sitemap, web, browser -> fetched by scan.py
 #     (handler = grants_gov | simpler | sam | rss | sitemap | web | page | browser)
-#   browser needs the optional Playwright package. Without it the channel becomes a manual reminder.
+#   browser needs the optional Playwright package. Without it scan.py hands the channel to the agent,
+#     which checks the page with its own browser tool (Scan step 4 in SKILL.md).
+#   page, and browser with no row_selector, row_regex or link_pattern -> watched for changes; give
+#     each a covers text, which is what the agent judges the page against
 #   email, alert   -> read by Claude during the email sweep (list the sender addresses)
 #   manual         -> no automation possible; listed in the plan as a reminder
 # signup: optional link where the user subscribes (email channels). See references/email-lists.md.

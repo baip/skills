@@ -73,7 +73,7 @@ Options in order of preference, all tested 2026-10-09 except where noted:
 
 1. A structured source behind the page: sitemap.xml with lastmod (DARPA), an RSS or Atom feed that is not linked from the listing page itself (DARPA's is linked only from its DARPAConnect page), an export view, or the data requests visible in browser developer tools. Data endpoints that need session cookies or signed parameters (InfoReady's) are brittle and not used.
 2. The same content through another channel: Exchange NOFOs on Grants.gov, DARPA BAAs on SAM.gov, limited submissions in research-office email.
-3. Headless rendering with the `browser` handler (Playwright and Chromium, optional). Heavier and sensitive to layout changes, so each browser channel logs a "check manually" line when its pattern stops matching. When scan.py cannot render, the agent checks the page with its own browser tool (Scan step 4 in SKILL.md).
+3. Headless rendering with the `browser` handler (Playwright and Chromium, optional). Heavier and sensitive to layout changes, so a browser channel whose rows or links stop matching is handed to the agent (`agent_checks`, kind `browse`), and so is one scan.py cannot render. The agent then checks the page with its own browser tool (Scan step 4 in SKILL.md). A browser channel with no extraction field is a rendered page watch.
 4. A self-hosted page-change monitor such as changedetection.io, which can render JavaScript and send notifications. Not tested here.
 5. A browser agent working in the user's own browser session, for pages behind a login. Semi-manual.
 

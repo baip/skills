@@ -73,6 +73,7 @@ TEMPLATE = SKILL_DIR / "config" / "profile.template.toml"
 USER_DIR = Path.home() / ".config" / "funding-monitor"
 UA = "funding-monitor/2.0 (+research funding scan; contact in profile)"
 TIMEOUT = 40
+PAGES_MARKER = ".funding-monitor-pages"
 
 GG_SEARCH = "https://api.grants.gov/v1/api/search2"
 GG_FETCH = "https://api.grants.gov/v1/api/fetchOpportunity"
@@ -89,11 +90,21 @@ MEANS_LABEL = {
     "sitemap": "Sitemap check (new or updated pages)",
     "page": "Program page watch (reports changes)",
     "browser": "Web page check (headless browser rendering)",
+    "browser-watch": "Rendered page watch (reports changes)",
     "email": "Email (newsletter or list)",
     "alert": "Email alert from a saved search at the provider",
     "manual": "Manual check (no automation possible)",
     "browser-check": "Check in your own browser (the site blocks scripts)",
 }
+
+
+def _today() -> dt.date:
+    """Today's date. Every date comparison goes through here, so tests can fix the date."""
+    return dt.date.today()
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now()
 
 
 # ------------------------------------------------------------------ profile and env
@@ -427,6 +438,36 @@ def _rec(**kw) -> dict:
     return base
 
 
+# ------------------------------------------------------------------ outcomes and hand-offs
+# Each handler may set one outcome per channel: ok, handed_off, thin or failed (the strongest wins).
+# Handlers that set none are judged by their log lines (_FAIL_RX), as before.
+_OUTCOME_RANK = {"ok": 0, "handed_off": 1, "thin": 2, "failed": 3}
+
+
+def _set_outcome(ctx: dict, ch: dict, outcome: str) -> None:
+    cur = ctx.setdefault("outcome", {}).get(ch["id"])
+    if cur is None or _OUTCOME_RANK[outcome] > _OUTCOME_RANK[cur]:
+        ctx["outcome"][ch["id"]] = outcome
+
+
+def _hand_off(ctx: dict, ch: dict, reason: str, kind: str = "browse", path=None, size: int | None = None) -> None:
+    """Give a channel to the agent or the user, in a structured list instead of a log phrase.
+    kind "browse": the agent checks the page with its own browser tool. kind "read": the agent
+    reads the text scan.py saved at `path` against the channel's covers. kind "user": the user
+    checks it in their own browser (the agent's tool must not get around the user's choice).
+    The log line keeps the words "check manually" that older instructions look for."""
+    url = ch.get("url", "")
+    ctx["log"].append(f"{ch['id']}: check manually: {reason}. {url}".rstrip())
+    entry = {"id": ch["id"], "name": ch.get("name", ch["id"]), "url": url,
+             "covers": ch.get("covers", ""), "reason": reason, "kind": kind}
+    if path:
+        entry["path"] = str(path)
+    if size is not None:
+        entry["size"] = size
+    ctx.setdefault("user_checks" if kind == "user" else "agent_checks", []).append(entry)
+    _set_outcome(ctx, ch, "handed_off")
+
+
 # ------------------------------------------------------------------ handlers
 def h_grants_gov(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     queries = ch.get("queries") or prof.get("queries", {}).get("api", [])
@@ -447,8 +488,8 @@ def h_grants_gov(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                 doc_type=h.get("docType", ""), posted=h.get("openDate", ""), close=h.get("closeDate", ""),
                 url=GG_VIEW.format(id=h["id"]), evidence="API"))
         time.sleep(0.3)
-    cutoff = dt.date.today() - dt.timedelta(days=ctx["since_days"])
-    out = [r for r in hits.values() if (_parse_date(r["posted"]) or dt.date.today()) >= cutoff]
+    cutoff = _today() - dt.timedelta(days=ctx["since_days"])
+    out = [r for r in hits.values() if (_parse_date(r["posted"]) or _today()) >= cutoff]
     ctx["log"].append(f"{ch['id']}: {len(out)} opportunities from {len(queries)} queries")
     return out
 
@@ -481,7 +522,7 @@ def h_simpler(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     if not key:
         ctx["log"].append(f"{ch['id']}: skipped, {ch.get('key_env', 'SIMPLER_API_KEY')} not found in any supported delivery form (run: scan.py credentials)")
         return []
-    start = (dt.date.today() - dt.timedelta(days=ctx["since_days"])).isoformat()
+    start = (_today() - dt.timedelta(days=ctx["since_days"])).isoformat()
     out: dict[str, dict] = {}
     for kw in ch.get("queries") or prof.get("queries", {}).get("api", []):
         payload = {"query": kw,
@@ -519,7 +560,7 @@ def h_sam(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     if not key:
         ctx["log"].append(f"{ch['id']}: skipped, {env} not found in any supported delivery form (run: scan.py credentials)")
         return []
-    today = dt.date.today()
+    today = _today()
     base = {"postedFrom": (today - dt.timedelta(days=ctx["since_days"])).strftime("%m/%d/%Y"),
             "postedTo": today.strftime("%m/%d/%Y"), "limit": 1000, "offset": 0,
             "ptype": ch.get("ptypes", ["o", "k", "p", "r", "s"])}
@@ -598,7 +639,7 @@ def h_rss(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     items = root.findall("./channel/item") or root.findall(f"{atom}entry")
     chan_date = (root.findtext("./channel/pubDate") or root.findtext("./channel/lastBuildDate")
                  or root.findtext(f"{atom}updated") or "")
-    cutoff = dt.date.today() - dt.timedelta(days=ctx["since_days"])
+    cutoff = _today() - dt.timedelta(days=ctx["since_days"])
     out, skipped = [], 0
     for it in items:
         title = (it.findtext("title") or it.findtext(f"{atom}title") or "").strip()
@@ -668,7 +709,11 @@ def _allowed(url: str, ch: dict, prof: dict, ctx: dict) -> bool:
     Fetches made despite a disallowance are logged."""
     respect = prof.get("fetching", {}).get("respect_robots", False) and not ch.get("ignore_robots", False)
     if respect:
-        return _robots_ok(url, ctx["log"], ch["id"])
+        if _robots_ok(url, [], ch["id"]):
+            return True
+        _hand_off(ctx, dict(ch, url=url), "robots.txt disallows automated fetching and this profile honors it",
+                  kind="user")
+        return False
     probe: list = []
     if not _robots_ok(url, probe, ch["id"]):
         ctx["log"].append(f"{ch['id']}: robots.txt disallows automated agents. Fetching anyway: the skill fetches at the user's request, not as search indexing.")
@@ -741,8 +786,8 @@ def h_web(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     pat = re.compile(ch.get("link_pattern", "."), re.I)
     min_len = int(ch.get("min_link_text", 12))
     seen, out = set(), []
-    cutoff = dt.date.today() - dt.timedelta(days=ctx["since_days"])
-    dated = undated_old = 0
+    cutoff = _today() - dt.timedelta(days=ctx["since_days"])
+    dated = undated_old = matched = 0
     for (href, text, sect_date), trail in zip(p.links, p.after):
         full = urllib.parse.urljoin(url, href)
         trail = " ".join(trail.split())[:500]
@@ -752,6 +797,7 @@ def h_web(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             if out and ch.get("capture_context", True) and len(out[-1]["text"]) < 900:
                 out[-1]["text"] = (out[-1]["text"] + " " + text + " " + trail).strip()[:900]
             continue
+        matched += 1
         d = _parse_date(sect_date) if sect_date else None
         if d:
             dated += 1
@@ -773,10 +819,10 @@ def h_web(ch: dict, prof: dict, ctx: dict) -> list[dict]:
         out[-1]["close"] = out[-1]["close"] or _deadline_text(out[-1]["text"])
     if undated_old:
         ctx["log"].append(f"{ch['id']}: {undated_old} links under section dates older than the window were skipped")
-    fp = hashlib.sha256(re.sub(r"\s+", " ", _clean(page)).encode()).hexdigest()[:16]
-    ctx.setdefault("page_fingerprints", {})[ch["id"]] = fp
-    if len(page) > 2000 and not out:
-        ctx["log"].append(f"{ch['id']}: page fetched but no matching links. It may be rendered by JavaScript. Check manually.")
+    if len(page) > 2000 and not matched and not ch.get("may_be_empty"):
+        # Nothing matched at all, before any date filtering: the page may be built by JavaScript or
+        # its layout changed. A quiet week on a dated page (links matched, all older) is not this.
+        _hand_off(ctx, ch, "the page was fetched but no links matched; it may be built by JavaScript or its layout changed")
     else:
         ctx["log"].append(f"{ch['id']}: {len(out)} matching links")
     return out
@@ -790,7 +836,7 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     if not _allowed(url, ch, prof, ctx):
         return []
     pat = re.compile(ch.get("loc_pattern", "."), re.I)
-    cutoff = dt.date.today() - dt.timedelta(days=ctx["since_days"])
+    cutoff = _today() - dt.timedelta(days=ctx["since_days"])
     entries: list[tuple[str, str]] = []
     todo, n_maps = [url], 0
     while todo and n_maps < int(ch.get("max_sitemaps", 10)):
@@ -814,7 +860,7 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             mod = re.search(r"<lastmod>\s*([^<\s]+)\s*</lastmod>", block)
             if loc and pat.search(loc.group(1)):
                 entries.append((loc.group(1), mod.group(1) if mod else ""))
-    recent = [(u, m) for u, m in entries if not m or (_parse_date(m) or dt.date.today()) >= cutoff]
+    recent = [(u, m) for u, m in entries if not m or (_parse_date(m) or _today()) >= cutoff]
     recent.sort(key=lambda x: x[1], reverse=True)
     out = []
     for loc, mod in recent[: int(ch.get("max_pages", 25))]:
@@ -844,15 +890,26 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
 
 
 _MONTH_DATE = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
+_NUM_DATE = r"\b\d{1,2}/\d{1,2}/\d{4}\b|\b\d{4}-\d{2}-\d{2}\b"
+_ANY_DATE = re.compile(f"{_MONTH_DATE}|{_NUM_DATE}", re.I)
 _DUE_WORDS = re.compile(r"due|deadline|close[sd]?|ends?\b|submi|nominat|applica|letter of intent|\bLOI\b|proposal", re.I)
+
+
+def _parse_any_date(s: str) -> dt.date | None:
+    """Month-name dates in their loose page forms ("Sept. 3 2027", "March 15th, 2027") and
+    numeric ones (07/01/2027, 2027-07-01)."""
+    s = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", s.strip())
+    s = re.sub(r"^([A-Za-z]{3})[a-z]*\.?", lambda m: m.group(1), s)  # "Sept." -> "Sep"
+    s = re.sub(r"(\d{1,2}),?\s+(\d{4})$", r"\1, \2", s)
+    return _parse_date(s)
 
 
 def _upcoming_deadlines(text: str, limit: int = 4) -> list[str]:
     """Dates that have not passed and sit near deadline words, with a little context."""
     out = []
-    for m in re.finditer(_MONTH_DATE, text, re.I):
-        d = _parse_date(re.sub(r"(\d)(st|nd|rd|th)", r"\1", m.group(0)))
-        if not d or d < dt.date.today():
+    for m in _ANY_DATE.finditer(text):
+        d = _parse_any_date(m.group(0))
+        if not d or d < _today():
             continue
         ctx_txt = text[max(0, m.start() - 90): m.end() + 60]
         if _DUE_WORDS.search(ctx_txt):
@@ -862,10 +919,168 @@ def _upcoming_deadlines(text: str, limit: int = 4) -> list[str]:
     return out
 
 
+# ------------------------------------------------------------------ page watch
+# One core for `page` channels (fetched HTML) and for `browser` channels with no extraction field
+# (rendered text). Snapshots in the state file carry the comparison scheme `v`; a snapshot with
+# another scheme, or made by another handler, becomes a new baseline without a report.
+PAGE_SCHEME = 2
+PAGE_MAX_CHARS = 200_000
+PAGE_MAX_LINES = 5_000
+_TIME_RX = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:[ap]\.?\s?m\.?)?|\b\d+\s+(?:seconds?|minutes?|mins?|hours?|hrs?"
+                      r"|days?|weeks?|months?)\s+ago\b", re.I)
+_KEEP_RX = re.compile(r"\$\s?\d[\d,]*(?:\.\d+)?(?:\s?(?:million|billion|[MKB])\b)?|\b(?:19|20)\d{2}\b", re.I)
+_SHELL_RX = re.compile(r"<noscript\b[^>]*>(?:(?!</noscript>).){0,400}?(?:enable|turn on|requires?)\s+javascript"
+                       r"|<div\b[^>]*\bid=[\"'](?:root|app|__next|__nuxt)[\"'][^>]*>\s*</div>", re.I | re.S)
+
+
+def _deadline_dates(text: str) -> list[str]:
+    """ISO dates that sit near deadline words. A "Last updated" date does not count."""
+    out = set()
+    for m in _ANY_DATE.finditer(text):
+        if _DUE_WORDS.search(text[max(0, m.start() - 90): m.end() + 60]):
+            d = _parse_any_date(m.group(0))
+            if d:
+                out.add(d.isoformat())
+    return sorted(out)
+
+
+def _dates_in(line: str) -> set[str]:
+    return {d.isoformat() for d in (_parse_any_date(m.group(0)) for m in _ANY_DATE.finditer(line)) if d}
+
+
+def _token(i: int) -> str:
+    return "\x00" + "".join(chr(97 + int(c)) for c in str(i)) + "\x00"
+
+
+def _normalize_line(line: str) -> str:
+    """The form a line is compared in: dates, clock times, "3 minutes ago" and loose digits become
+    placeholders, while years, money amounts and opportunity numbers are kept, so a new cycle
+    ("2027 Call"), a new ceiling ("$500,000") or a new solicitation number still counts as a change.
+    Deadline dates are compared separately (_deadline_dates)."""
+    kept: list[str] = []
+
+    def keep(m: re.Match) -> str:
+        kept.append(m.group(0))
+        return _token(len(kept) - 1)
+
+    s = _ANY_DATE.sub("<date>", line)
+    s = _TIME_RX.sub("<time>", s)
+    s = _NUM_RX.sub(keep, s)
+    s = _KEEP_RX.sub(keep, s)
+    s = re.sub(r"\d+", "#", s)
+    return re.sub("\x00([a-j]+)\x00", lambda m: kept[int("".join(str(ord(c) - 97) for c in m.group(1)))], s)
+
+
+def _thin_reason(ch: dict, text: str, html_text: str | None) -> str:
+    """Why the text looks like a page shell rather than the page, or "" when it looks real."""
+    n = len(text)
+    floor = int(ch.get("min_text_chars", 300))
+    if n < floor:
+        return f"only {n} characters of text, under min_text_chars {floor}"
+    if n < 1500 and html_text:
+        markup = re.sub(r"(?is)<(script|style|svg)\b.*?</\1>", " ", html_text)
+        if len(markup) > 50 * n:
+            return f"{len(markup)} characters of markup for {n} of text"
+        if _SHELL_RX.search(html_text):
+            return "the page asks for JavaScript or has an empty app root"
+        if re.search(r"\bLoading\s*(?:…|\.\.\.)", text):
+            return "the page shows a loading placeholder"
+    return ""
+
+
+def _write_snapshot(ctx: dict, cid: str, text: str) -> Path | None:
+    folder = ctx.get("pages_dir")
+    if not folder:
+        return None
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / PAGES_MARKER).write_text("Page texts written by funding-monitor's scan.py for the agent to read.\n")
+    path = folder / f"{re.sub(r'[^A-Za-z0-9._-]', '_', cid)}.txt"
+    path.write_text(text)
+    return path
+
+
+def _watch_text(ch: dict, ctx: dict, title: str, lines: list[str], url: str, how: str,
+                html_text: str | None = None) -> list[dict]:
+    cid = ch["id"]
+    lines = lines[:PAGE_MAX_LINES]
+    text = "\n".join(lines)[:PAGE_MAX_CHARS]
+    thin = _thin_reason(ch, text, html_text)
+    if ctx.get("check_mode"):
+        first = " | ".join(lines[:3])[:240]
+        ctx["log"].append(f"{cid}: {len(text)} characters in {len(lines)} lines, "
+                          f"{'looks like a page shell (' + thin + ')' if thin else 'looks like real content'}. First lines: {first}")
+        if thin:
+            _set_outcome(ctx, ch, "thin")
+        return []
+    if thin:
+        hint = ' Try handler = "browser".' if how == "page" else ""
+        _hand_off(ctx, ch, f"the page looks built by JavaScript ({thin}).{hint}")
+        _set_outcome(ctx, ch, "thin")
+        return []
+    _set_outcome(ctx, ch, "ok")
+    flat = " ".join(lines)
+    upcoming = _upcoming_deadlines(flat)
+    close = _deadline_text(flat) or "; ".join(upcoming[:2])
+    base = dict(source=cid, channel=cid, id=url, title=title, agency=ch.get("agency", ""),
+                agency_code=ch.get("agency_code", ""), posted="", close=close, url=url, evidence="page",
+                watch=True, uid=f"page:{cid}:{_today().isoformat()}")
+    if not ctx.get("stateful"):
+        path = _write_snapshot(ctx, cid, text)
+        _hand_off(ctx, ch, "no state file, so changes cannot be detected: read the saved page text against "
+                           "the channel's covers", kind="read", path=path, size=len(text))
+        if upcoming:
+            return [_rec(doc_type="page shows an upcoming deadline", text=text[:1500], **base)]
+        return []
+    dates = _deadline_dates(flat)
+    norm_hashes = [hashlib.sha256(_normalize_line(ln).encode()).hexdigest()[:10] for ln in lines]
+    fp = hashlib.sha256(("\n".join(norm_hashes) + "|" + ",".join(dates)).encode()).hexdigest()[:16]
+    prev = ctx.get("state", {}).get("pages", {}).get(cid)
+    snap = {"v": PAGE_SCHEME, "how": how, "fp": fp, "lines": sorted(set(norm_hashes)), "dates": dates,
+            "seen": _today().isoformat(), "changed_streak": 0, "thin_streak": 0}
+    ctx.setdefault("pages", {})[cid] = snap
+    if not prev or not prev.get("fp"):
+        ctx["log"].append(f"{cid}: page now watched")
+        return [_rec(doc_type="page now watched", text=text[:1500], **base)]
+    if prev.get("v") != PAGE_SCHEME or prev.get("how", how) != how:
+        ctx["log"].append(f"{cid}: new baseline (the comparison method or handler changed since "
+                          f"{prev.get('seen', 'the last run')}), not reported as a change")
+        return []
+    if prev["fp"] == fp:
+        ctx["log"].append(f"{cid}: page unchanged since {prev.get('seen', 'the last run')}")
+        return []
+    old = set(prev.get("lines", []))
+    new_dates = set(dates) - set(prev.get("dates", []))
+    quoted = [ln for ln, h in zip(lines, norm_hashes) if h not in old or (_dates_in(ln) & new_dates)]
+    removed = len(old - set(norm_hashes))
+    snap["changed_streak"] = int(prev.get("changed_streak", 0)) + 1
+    status = "page changed" + (" (changes on most runs)" if snap["changed_streak"] >= 3 else "")
+    note = ("New or changed text: " + " | ".join(quoted[:12])) if quoted else \
+        f"{removed} lines were removed from the page."
+    if new_dates:
+        note += f" New deadline dates: {', '.join(sorted(new_dates))}."
+    ctx["log"].append(f"{cid}: {status}")
+    return [_rec(doc_type=status, text=(note + " " + text)[:1500], **base)]
+
+
+def _page_title(page: str, ch: dict, url: str) -> str:
+    t = re.search(r"<title>(.*?)</title>", page, re.S | re.I)
+    title = _clean(t.group(1)) if t else ch.get("name", url)
+    suf = ch.get("title_suffix", "")
+    if suf and title.endswith(suf):
+        title = title[: -len(suf)].strip()
+    return title or ch.get("name", url)
+
+
+def _page_lines(page: str) -> list[str]:
+    main = re.sub(r"(?s)<!--.*?-->", " ", page)
+    main = re.sub(r"(?is)<(head|script|style|nav|header|footer|noscript|svg|form)\b.*?</\1>", " ", main)
+    main = re.sub(r"<[^>]*>", lambda m: m.group(0).replace("\n", " "), main)  # tags that span lines
+    main = re.sub(r"(?i)<(br|/p|/div|/li|/h\d|/tr)\b[^>]*>", "\n", main)
+    return [ln for ln in (_clean(x) for x in main.split("\n")) if len(ln) > 3]
+
+
 def h_page(ch: dict, prof: dict, ctx: dict) -> list[dict]:
-    """Watch one program page that has no feed or listing. With --state, report it the first time
-    and whenever its text changes, quoting the lines that are new. Without state, report it only
-    when it shows a deadline that has not passed, since there is no way to tell what changed."""
+    """Watch one program page that has no feed or listing (see _watch_text)."""
     url = ch["url"]
     if not _allowed(url, ch, prof, ctx):
         return []
@@ -874,38 +1089,7 @@ def h_page(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     except Exception as e:  # noqa: BLE001
         ctx["log"].append(f"{ch['id']}: fetch failed: {e}")
         return []
-    t = re.search(r"<title>(.*?)</title>", page, re.S | re.I)
-    title = _clean(t.group(1)) if t else ch.get("name", url)
-    suf = ch.get("title_suffix", "")
-    if suf and title.endswith(suf):
-        title = title[: -len(suf)].strip()
-    main = re.sub(r"(?is)<(script|style|nav|header|footer|noscript|svg|form)\b.*?</\1>", " ", page)
-    main = re.sub(r"(?i)<(br|/p|/div|/li|/h\d|/tr)\b[^>]*>", "\n", main)
-    lines = [ln for ln in (_clean(x) for x in main.split("\n")) if len(ln) > 3]
-    text = "\n".join(lines)
-    fp = hashlib.sha256(text.encode()).hexdigest()[:16]
-    line_hashes = sorted({hashlib.sha256(ln.encode()).hexdigest()[:10] for ln in lines})
-    upcoming = _upcoming_deadlines(" ".join(lines))
-    close = _deadline_text(" ".join(lines)) or ("; ".join(upcoming[:2]))
-    prev = ctx.get("state", {}).get("pages", {}).get(ch["id"]) if ctx.get("stateful") else None
-    ctx.setdefault("pages", {})[ch["id"]] = {"fp": fp, "lines": line_hashes, "seen": dt.date.today().isoformat()}
-    if ctx.get("stateful"):
-        if prev and prev.get("fp") == fp:
-            ctx["log"].append(f"{ch['id']}: page unchanged since {prev.get('seen', 'the last run')}")
-            return []
-        old = set(prev.get("lines", [])) if prev else set()
-        added = [ln for ln in lines if hashlib.sha256(ln.encode()).hexdigest()[:10] not in old]
-        status = "page changed" if prev else "page now watched"
-        note = (" New or changed text: " + " | ".join(added[:12])) if prev else ""
-    else:
-        if not upcoming:
-            ctx["log"].append(f"{ch['id']}: no upcoming deadline on the page (without --state, changes cannot be detected)")
-            return []
-        status, note = "page shows an upcoming deadline", ""
-    ctx["log"].append(f"{ch['id']}: {status}")
-    return [_rec(source=ch["id"], channel=ch["id"], uid=f"page:{url}:{fp}", id=url, title=title,
-                 agency=ch.get("agency", ""), agency_code=ch.get("agency_code", ""), doc_type=status,
-                 posted="", close=close, url=url, text=(note + " " + text)[:1500].strip(), evidence="page")]
+    return _watch_text(ch, ctx, _page_title(page, ch, url), _page_lines(page), url, "page", html_text=page)
 
 
 def _embedded_records(ch: dict, ctx: dict) -> list[dict] | None:
@@ -938,7 +1122,7 @@ def _embedded_records(ch: dict, ctx: dict) -> list[dict] | None:
          "agency": "agency", "doc_type": "doc_type", **ch.get("fields", {})}
     skip = ch.get("skip_if_true", [])
     skip = [skip] if isinstance(skip, str) else skip
-    today = dt.date.today()
+    today = _today()
     cutoff = today - dt.timedelta(days=ctx["since_days"])
     out, seen, dropped = [], set(), 0
     for r in rows:
@@ -981,7 +1165,8 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     """Render a JavaScript page with headless Chromium (optional Playwright dependency), then
     read table rows from the DOM (row_selector + columns, most robust), parse rows from the
     visible text (row_regex with named groups number, title, desc, due, posted, agency, link),
-    or collect rendered links matching link_pattern.
+    or collect rendered links matching link_pattern. With none of the three, the rendered text is
+    watched for changes like a `page` channel (_watch_text).
     With `embedded_json` set, the records the page embeds are read without a browser first, and
     rendering is only the fallback. Without Playwright the channel is reported as a manual check."""
     url = ch["url"]
@@ -993,8 +1178,8 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             return got
         ctx["log"].append(f"{ch['id']}: falling back to rendering the page")
     if not playwright_available():
-        ctx["log"].append(f"{ch['id']}: Playwright not installed, check manually: {url} "
-                          "(pip install playwright, then python3 -m playwright install chromium)")
+        _hand_off(ctx, ch, "Playwright is not installed here (pip install playwright, then "
+                           "python3 -m playwright install chromium)")
         return []
     if not _allowed(url, ch, prof, ctx):
         return []
@@ -1005,10 +1190,17 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             try:
                 browser = pw.chromium.launch()
             except Exception as e:  # noqa: BLE001
-                ctx["log"].append(f"{ch['id']}: Chromium unavailable ({str(e)[:80]}). Run: python3 -m playwright install chromium")
+                _hand_off(ctx, ch, f"Chromium is not available to Playwright ({str(e)[:80]}); run "
+                                   "python3 -m playwright install chromium")
                 return []
             page = browser.new_page(user_agent=UA)
-            page.goto(url, wait_until="networkidle", timeout=timeout)
+            resp = page.goto(url, wait_until="networkidle", timeout=timeout)
+            status = resp.status if resp else None
+            if status is None or status >= 400:
+                browser.close()
+                ctx["log"].append(f"{ch['id']}: rendering failed: HTTP {status if status else 'no response'}")
+                _set_outcome(ctx, ch, "failed")
+                return []
             if ch.get("wait_for"):
                 page.wait_for_selector(ch["wait_for"], timeout=timeout)
             if ch.get("row_selector"):
@@ -1018,6 +1210,14 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                 except Exception:  # noqa: BLE001
                     pass
             page.wait_for_timeout(int(ch.get("wait_ms", 2000)))
+            html_text = page.content()
+            who = _blocked_by(html_text.encode("utf-8", "replace"))
+            if who:
+                browser.close()
+                ctx["log"].append(f"{ch['id']}: rendering failed: blocked by bot protection ({who})")
+                _set_outcome(ctx, ch, "failed")
+                return []
+            title = page.title()
             text = page.inner_text("body")
             links = page.eval_on_selector_all("a", "els => els.map(e => [e.href, (e.innerText || '').trim()])")
             dom_rows = []
@@ -1028,12 +1228,19 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                     ".map(c => (c.innerText || '').trim().replace(/\\s+/g, ' ')),"
                     " link: (r.querySelector('a[href]') || {}).href || ''}))",
                     ch.get("cell_selector", "td, [role=cell], [role=gridcell]"))
+            watched_text = ""
+            if not (ch.get("row_selector") or ch.get("row_regex") or ch.get("link_pattern")):
+                watched_text = page.evaluate(
+                    "() => { for (const e of document.querySelectorAll('nav, header, footer, aside, script, style, noscript'))"
+                    " e.remove(); return document.body ? document.body.innerText : ''; }")
             browser.close()
     except Exception as e:  # noqa: BLE001
-        ctx["log"].append(f"{ch['id']}: rendering failed: {str(e)[:160]}. Check manually: {url}")
+        ctx["log"].append(f"{ch['id']}: rendering failed: {str(e)[:160]}")
+        _set_outcome(ctx, ch, "failed")
+        _hand_off(ctx, ch, "the page could not be rendered here")
         return []
     out = []
-    today = dt.date.today()
+    today = _today()
     cutoff = today - dt.timedelta(days=ctx["since_days"])
     if ch.get("row_selector") or ch.get("row_regex"):
         if ch.get("row_selector"):
@@ -1072,9 +1279,9 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                             text=g.get("desc", ""), evidence="page"))
         ctx["log"].append(f"{ch['id']}: rendered page, {matched} rows matched, {len(out)} kept, {dropped} dropped by date")
         if not matched:
-            ctx["log"].append(f"{ch['id']}: no rows matched. The layout may have changed. Check manually: {url}")
-    else:
-        pat = re.compile(ch.get("link_pattern", "."), re.I)
+            _hand_off(ctx, ch, "no rows matched on the rendered page; the layout may have changed")
+    elif ch.get("link_pattern"):
+        pat = re.compile(ch["link_pattern"], re.I)
         seen = set()
         for href, t in links:
             if len(t) >= int(ch.get("min_link_text", 12)) and (pat.search(href) or pat.search(t)) and href not in seen:
@@ -1083,6 +1290,11 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                                 agency=ch.get("agency", ""), agency_code=ch.get("agency_code", ""),
                                 doc_type="rendered link", url=href, evidence="page"))
         ctx["log"].append(f"{ch['id']}: rendered page, {len(out)} matching links")
+    else:
+        lines = [ln for ln in (" ".join(x.split()) for x in watched_text.split("\n")) if len(ln) > 3]
+        suf = ch.get("title_suffix", "")
+        title = (title[: -len(suf)].strip() if suf and title.endswith(suf) else title) or ch.get("name", url)
+        return _watch_text(ch, ctx, title, lines, url, "rendered", html_text=html_text)
     return out
 
 
@@ -1138,11 +1350,16 @@ def score(rec: dict, prof: dict) -> None:
 
 
 # ------------------------------------------------------------------ plan / check
+def _is_browser_watch(ch: dict) -> bool:
+    return (ch.get("handler") == "browser" and not ch.get("embedded_json")
+            and not (ch.get("row_selector") or ch.get("row_regex") or ch.get("link_pattern")))
+
+
 def channel_status(ch: dict) -> str:
     if not ch.get("enabled", True):
         return "disabled"
     if ch.get("handler") == "browser" and not ch.get("embedded_json") and not playwright_available():
-        return "needs Playwright (falls back to manual)"
+        return "needs Playwright (until installed, the agent checks it with its own browser tool)"
     env = ch.get("key_env")
     if env and not get_secret(env):
         return f"needs {env}"
@@ -1171,9 +1388,18 @@ def cmd_plan(prof: dict, args) -> int:
             means = MEANS_LABEL["browser-check"]
         elif ch.get("handler") == "browser" and ch.get("embedded_json"):
             means = "Web page check (data embedded in the page, browser rendering as fallback)"
+        elif _is_browser_watch(ch):
+            means = MEANS_LABEL["browser-watch"]
         if ch.get("means") in ("email", "alert") and ch.get("senders"):
             means += f" from {', '.join(ch['senders'])}"
         print(f"| {ch.get('name', ch['id'])} | {ch.get('covers', '')} | {means} | {ch.get('frequency', 'each scan')} | {channel_status(ch)} |")
+    blind = [c for c in prof["channel"] if c.get("enabled", True) and not c.get("covers")
+             and (c.get("handler") == "page" or _is_browser_watch(c))]
+    if blind:
+        print("\n## Page watches with no covers text\n")
+        print("The agent judges a watched page against its channel's covers, so write one for each:")
+        for c in blind:
+            print(f"- {c.get('name', c['id'])} ({c['id']})")
     todo = [c for c in prof["channel"] if c.get("enabled", True) and c.get("means") in ("email", "alert")
             and not c.get("senders")]
     if todo:
@@ -1214,7 +1440,7 @@ def cmd_credentials(prof: dict) -> int:
 
 
 def cmd_check(prof: dict, args) -> int:
-    ctx = {"since_days": 30, "log": []}
+    ctx = {"since_days": 30, "log": [], "check_mode": True}
     failed = 0
     for ch in prof["channel"]:
         if args.channel and ch["id"] != args.channel:
@@ -1236,10 +1462,19 @@ def cmd_check(prof: dict, args) -> int:
         if ch.get("handler") == "sam":
             test["max_requests_per_run"] = 1
         n0 = len(ctx["log"])
+        ctx.get("outcome", {}).pop(ch["id"], None)  # one ctx is shared across channels
         items = h(test, prof, ctx)
         msgs = "; ".join(ctx["log"][n0:])
-        bad = channel_failed(items, ctx["log"][n0:])
-        label = "OK" if items else ("FAILED" if bad else "REACHABLE, nothing new in the last 30 days")
+        outcome = ctx.get("outcome", {}).get(ch["id"])
+        bad = channel_failed(items, ctx["log"][n0:], outcome)
+        if outcome == "thin":
+            label = "THIN (the agent would check it with its browser tool)"
+        elif outcome == "handed_off" and not items:
+            label = "HANDED TO THE AGENT"
+        elif ch.get("handler") == "page" or _is_browser_watch(ch):
+            label = "FAILED" if bad else "WATCHABLE"
+        else:
+            label = "OK" if items else ("FAILED" if bad else "REACHABLE, nothing new in the last 30 days")
         print(f"- {ch['id']}: {label} ({len(items)} items) {msgs}")
         failed += bad
     for host in sorted(_NET["chain_completed"]):
@@ -1269,24 +1504,26 @@ def probe_blocked(ch: dict) -> str:
 # ------------------------------------------------------------------ scan
 def load_state(p: Path | None) -> dict:
     if p and p.exists():
-        return json.loads(p.read_text())
-    return {"seen": {}, "last_run": {}, "page_fingerprints": {}}
+        state = json.loads(p.read_text())
+        state.pop("page_fingerprints", None)  # an older page-change record, replaced by "pages"
+        return state
+    return {"seen": {}, "last_run": {}}
 
 
 def due(ch: dict, state: dict) -> bool:
     every = {"each scan": 0, "daily": 1, "weekly": 7, "biweekly": 14, "monthly": 30}.get(ch.get("frequency", "each scan"), 0)
     last = state.get("last_run", {}).get(ch["id"])
-    return not last or (dt.date.today() - dt.date.fromisoformat(last)).days >= every
+    return not last or (_today() - dt.date.fromisoformat(last)).days >= every
 
 
 def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -> str:
-    lines = [f"# Funding scan, {dt.date.today().isoformat()}", "",
+    lines = [f"# Funding scan, {_today().isoformat()}", "",
              f"Profile: {ctx['profile']}. Window: last {args.since_days} days. "
              f"State: {args.state or 'none (window-based, may repeat items)'}.", ""]
     if ctx.get("network_down"):
         lines += [f"**{NETWORK_HINT}**", ""]
-    elif ctx.get("failed_channels"):
-        lines += [f"**Channels that failed this run (see the run log):** {', '.join(ctx['failed_channels'])}.", ""]
+    elif ctx.get("failed_banner"):
+        lines += [f"**Channels that failed this run (see the run log):** {', '.join(ctx['failed_banner'])}.", ""]
     for key, label in [("strong", "Strong fit"), ("possible", "Possible fit"), ("low", "Low relevance"),
                        ("filtered", "Filtered out (audit these)")]:
         grp = sorted([r for r in items if r["bucket"] == key], key=lambda r: -r["score"])
@@ -1307,6 +1544,19 @@ def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -
             lines.append(f"- {r['url']}")
             lines.append("")
         lines.append("")
+    if ctx.get("agent_checks"):
+        lines += ["## For the agent to read", "",
+                  "scan.py could not settle these. The agent reads each one against its covers text: kind read "
+                  "is a saved page text (path), kind browse is a page for the agent's own browser tool.", ""]
+        for e in ctx["agent_checks"]:
+            where = f" Text: {e['path']} ({e.get('size', 0)} characters)." if e.get("path") else ""
+            lines.append(f"- {e['name']} [{e['kind']}]: {e['reason']}. {e['url']}{where} Covers: {e['covers'] or 'not stated'}")
+        lines.append("")
+    if ctx.get("user_checks"):
+        lines += ["## Check in your own browser", ""]
+        for e in ctx["user_checks"]:
+            lines.append(f"- {e['name']}: {e['reason']}. {e['url']}")
+        lines.append("")
     if ctx.get("blocked_channels"):
         lines += ["## Blocked by bot protection: check these in your own browser", ""]
         for ch in ctx["blocked_channels"]:
@@ -1326,7 +1576,8 @@ def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -
                   "too, leave it; if it works for you, see the advice for its kind of failure.", ""]
         advice = {"refused": "this agent's network refuses the site: consider a browser check-in",
                   "blocked": "bot protection: consider a browser check-in",
-                  "error": "the site did not answer or returned an error"}
+                  "error": "the site did not answer or returned an error",
+                  "thin": 'the page looks built by JavaScript: try handler = "browser"'}
         for f in ctx["failing_channels"]:
             lines.append(f"- {f['name']}: {f['count']} scans in a row since {f['since']} "
                          f"({advice.get(f['kind'], f['kind'])}). {f['url']}")
@@ -1400,9 +1651,34 @@ NETWORK_HINT = ("Every channel that needs the network failed. This usually means
                 "command (see references/agents.md) and run it again.")
 
 
-def channel_failed(items: list, new_log: list[str]) -> bool:
-    """A channel failed when it returned nothing and logged a fetch, HTTP or parse error."""
+def channel_failed(items: list, new_log: list[str], outcome: str | None = None) -> bool:
+    """A channel failed when its handler said so, or (handlers that set no outcome) when it
+    returned nothing and logged a fetch, HTTP or parse error."""
+    if outcome:
+        return outcome == "failed"
     return not items and any(_FAIL_RX.search(m) for m in new_log)
+
+
+def _prepare_pages_dir(out_dir: Path, stamp: str) -> Path:
+    """The folder for page texts handed to the agent. Today's folder is emptied first, so files of
+    removed channels do not linger. Only folders that carry the marker file are touched."""
+    folder = out_dir / f"funding-scan-{stamp}-pages"
+    if (folder / PAGES_MARKER).exists():
+        for f in folder.glob("*.txt"):
+            f.unlink()
+    return folder
+
+
+def _prune_pages_dirs(out_dir: Path, stamp: str) -> None:
+    for folder in out_dir.glob("funding-scan-*-pages"):
+        if folder.name != f"funding-scan-{stamp}-pages" and (folder / PAGES_MARKER).exists():
+            for f in folder.iterdir():
+                if f.is_file() and (f.suffix == ".txt" or f.name == PAGES_MARKER):
+                    f.unlink()
+            try:
+                folder.rmdir()
+            except OSError:
+                pass  # something else is in it: leave it
 
 
 def cmd_scan(prof: dict, args) -> int:
@@ -1410,15 +1686,16 @@ def cmd_scan(prof: dict, args) -> int:
     state = load_state(args.state)
     ctx["state"], ctx["stateful"] = state, bool(args.state)
     items, manual = [], []
-    failed, blocked, refused = [], [], []
-    today = dt.date.today().isoformat()
+    failed, blocked, refused, thin = [], [], [], []
+    today = _today().isoformat()
+    ctx["pages_dir"] = _prepare_pages_dir(args.out_dir, today)
     for ch in prof["channel"]:
         if not ch.get("enabled", True):
             continue
         h = HANDLERS.get(ch.get("handler", ""))
         if not h:
             months = ch.get("months")
-            if months and dt.date.today().month not in months:
+            if months and _today().month not in months:
                 ctx["log"].append(f"{ch['id']}: reminder not shown this month (months {months})")
             else:
                 manual.append(ch)
@@ -1432,7 +1709,7 @@ def cmd_scan(prof: dict, args) -> int:
         ctx["since_days"] = args.since_days
         last = state.get("last_run", {}).get(ch["id"]) if args.state else None
         if last:
-            gap = min((dt.date.today() - dt.date.fromisoformat(last)).days + 1, 60)
+            gap = min((_today() - dt.date.fromisoformat(last)).days + 1, 60)
             if gap > args.since_days:
                 ctx["since_days"] = gap
                 ctx["log"].append(f"{ch['id']}: window widened to {gap} days, back to its last run on {last}")
@@ -1440,6 +1717,7 @@ def cmd_scan(prof: dict, args) -> int:
         ctx["since_days"] = args.since_days
         items += got
         new_log = ctx["log"][n0:]
+        outcome = ctx.get("outcome", {}).get(ch["id"])
         kind = "error"
         if any("blocked by bot protection" in m for m in new_log):
             blocked.append(ch)
@@ -1447,7 +1725,14 @@ def cmd_scan(prof: dict, args) -> int:
         if any(REFUSED_NOTE in m for m in new_log):
             refused.append(ch)
             kind = "refused"
-        if channel_failed(got, new_log):
+        if outcome == "thin" and args.state:
+            # Keep the last good snapshot; only count thin runs in a row.
+            rec = state.setdefault("pages", {}).setdefault(ch["id"], {})
+            rec["thin_streak"] = int(rec.get("thin_streak", 0)) + 1
+            rec.setdefault("thin_since", today)
+        if outcome == "thin":
+            thin.append(ch["id"])
+        if channel_failed(got, new_log, outcome):
             failed.append(ch["id"])  # not marked as run, so it is retried next time
             # Count failed scans in a row, so a channel that keeps failing is raised with the user
             # while it is still retried every run.
@@ -1459,8 +1744,8 @@ def cmd_scan(prof: dict, args) -> int:
             state.setdefault("last_run", {})[ch["id"]] = today
             state.get("failures", {}).pop(ch["id"], None)
 
-    deduped = dedupe(items)
-    items = deduped
+    # Page-watch items stand for a page, not an opportunity: never merge them with other records.
+    items = dedupe([r for r in items if not r.get("watch")]) + [r for r in items if r.get("watch")]
     for r in items:
         score(r, prof)
     if args.details:
@@ -1473,33 +1758,35 @@ def cmd_scan(prof: dict, args) -> int:
     floors = {c["id"]: c["min_bucket"] for c in prof["channel"] if c.get("min_bucket")}
     rank = {"filtered": 0, "low": 1, "possible": 2, "strong": 3}
     for r in items:
-        f = floors.get(r["channel"])
+        f = floors.get(r["channel"]) or ("possible" if r.get("watch") else None)
         if f and rank.get(r["bucket"], 0) < rank[f] and r["bucket"] != "filtered":
             r["bucket"] = f
             r["flags"] = r.get("flags", [])
 
     if args.state:
         before = len(items)
-        items = [r for r in items if r["uid"] not in state["seen"]] if not args.include_seen else items
+        # Page-watch items skip this: their snapshot already decides whether there is news.
+        items = [r for r in items if r.get("watch") or r["uid"] not in state["seen"]] \
+            if not args.include_seen else items
         ctx["log"].append(f"state: {before - len(items)} previously seen items suppressed")
-        now = dt.datetime.now().isoformat(timespec="seconds")
+        now = _now().isoformat(timespec="seconds")
         for r in items:
-            state["seen"].setdefault(r["uid"], now)
+            if not r.get("watch"):
+                state["seen"].setdefault(r["uid"], now)
         for cid, snap in ctx.get("pages", {}).items():
             if cid not in failed:
                 state.setdefault("pages", {})[cid] = snap
-        for cid, fp in ctx.get("page_fingerprints", {}).items():
-            old = state.setdefault("page_fingerprints", {}).get(cid)
-            if old and old != fp:
-                ctx["log"].append(f"{cid}: page content changed since last run")
-            state["page_fingerprints"][cid] = fp
 
     for host in sorted(_NET["chain_completed"]):
         ctx["log"].append(f"{host}: incomplete certificate chain completed from its CA Issuers address "
                           "and verified against the system's trusted roots")
     # A proxy that refuses a host has answered, so the agent has a network: not "network down".
     network_down = bool(failed) and not items and not _NET["any_success"] and not _NET["refused_hosts"]
+    if network_down:
+        ctx["agent_checks"], ctx["user_checks"] = [], []
+    handed = {e["id"] for e in ctx.get("agent_checks", []) + ctx.get("user_checks", [])}
     ctx["failed_channels"] = failed
+    ctx["failed_banner"] = [cid for cid in failed if cid not in handed]
     ctx["blocked_channels"] = blocked
     ctx["refused_channels"] = refused
     ctx["network_down"] = network_down
@@ -1508,6 +1795,12 @@ def cmd_scan(prof: dict, args) -> int:
     failing = [dict(id=cid, name=by_id.get(cid, {}).get("name", cid), url=by_id.get(cid, {}).get("url", ""), **f)
                for cid, f in sorted(state.get("failures", {}).items())
                if cid in failed and f["count"] >= threshold] if args.state else []
+    # Pages that keep coming back as a shell have their own threshold (2), separate from
+    # alert_after_failed_scans, because they answer fine and only the handler is wrong.
+    failing += [dict(id=cid, name=by_id.get(cid, {}).get("name", cid), url=by_id.get(cid, {}).get("url", ""),
+                     count=rec["thin_streak"], since=rec.get("thin_since", today), kind="thin")
+                for cid, rec in sorted(state.get("pages", {}).items())
+                if cid in thin and int(rec.get("thin_streak", 0)) >= 2] if args.state else []
     ctx["failing_channels"] = failing
     for f in failing:
         ctx["log"].append(f"{f['id']}: failed {f['count']} scans in a row (since {f['since']}, {f['kind']})")
@@ -1517,9 +1810,10 @@ def cmd_scan(prof: dict, args) -> int:
         print(f"WARNING: {NETWORK_HINT}", file=sys.stderr)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = dt.date.today().isoformat()
+    stamp = _today().isoformat()
     (args.out_dir / f"funding-scan-{stamp}.md").write_text(render(items, ctx, prof, args, manual))
     (args.out_dir / f"funding-scan-{stamp}.json").write_text(json.dumps(items, indent=1, default=str))
+    _prune_pages_dirs(args.out_dir, stamp)
     # State is saved after the outputs, so a state path the sandbox cannot write still leaves a digest.
     state_saved = None
     if args.state:
@@ -1534,6 +1828,8 @@ def cmd_scan(prof: dict, args) -> int:
                   "for example ./state.json (see references/agents.md).", file=sys.stderr)
     counts = {b: sum(r["bucket"] == b for r in items) for b in ("strong", "possible", "low", "filtered")}
     print(json.dumps({"out_dir": str(args.out_dir),
+                      "agent_checks": ctx.get("agent_checks", []),
+                      "user_checks": ctx.get("user_checks", []),
                       "blocked_channels": [c["id"] for c in blocked],
                       "refused_channels": [{"id": c["id"], "url": c.get("url", "")} for c in refused],
                       "failing_channels": failing,
@@ -1541,7 +1837,8 @@ def cmd_scan(prof: dict, args) -> int:
                                             "check_in_browser": bool(c.get("check_in_browser"))}
                                            for c in manual if c.get("means") == "manual"],
                       "files": [f"funding-scan-{stamp}.md", f"funding-scan-{stamp}.json"],
-                      "counts": counts, "failed_channels": failed, "network_down": network_down,
+                      "counts": counts, "failed_channels": failed, "thin_channels": thin,
+                      "network_down": network_down,
                       "state_saved": state_saved, "log": ctx["log"]}, indent=1))
     return 2 if network_down else 0
 
