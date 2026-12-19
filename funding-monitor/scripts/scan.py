@@ -195,13 +195,18 @@ REFUSED_NOTE = "refused by this agent's network"
 
 # Some sites put a bot-protection service in front of their pages. scan.py identifies itself
 # honestly and does not try to get past these. It recognises the challenge pages, so they are
-# reported as blocked (and sent to the user's own browser, see check_in_browser) instead of
-# being parsed as content. Incapsula answers 200 with a challenge, so status alone is not enough.
+# reported (a scripted fetch as blocked, a rendered page as handed to the agent) instead of being
+# parsed as content. Incapsula answers 200 with a challenge, so status alone is not enough.
+# Whether a site answers with one depends on the network the request comes from.
+# Normal pages behind these services carry some of the same names, so the markers are narrow:
+# Cloudflare's bot-detection script (/cdn-cgi/challenge-platform/scripts/jsd/) sits on ordinary
+# pages, and Incapsula injects _Incapsula_Resource into every page it serves.
 _BLOCK_MARKERS = [
-    ("Cloudflare challenge", re.compile(rb"<title>Just a moment\.\.\.</title>|Attention Required! \| Cloudflare|/cdn-cgi/challenge-platform", re.I)),
-    ("Imperva Incapsula challenge", re.compile(rb"_Incapsula_Resource|Incapsula incident ID", re.I)),
-    ("Akamai access denial", re.compile(rb"<title>Access Denied</title>[\s\S]{0,800}(errors\.edgesuite\.net|Reference&#32;&#35;)", re.I)),
+    ("Cloudflare challenge", re.compile(rb"<title>Just a moment\.\.\.</title>|Attention Required! \| Cloudflare|_cf_chl_opt|/cdn-cgi/challenge-platform/h/", re.I)),
+    ("Imperva Incapsula challenge", re.compile(rb"Incapsula incident ID", re.I)),
+    ("Akamai access denial", re.compile(rb"<title>Access Denied</title>[\s\S]{0,800}(errors\.edgesuite\.net|Reference&#32;&#35;|Reference \d)", re.I)),
 ]
+_INCAPSULA_SMALL = re.compile(rb"_Incapsula_Resource", re.I)  # a challenge only in a small body
 
 
 class BlockedError(urllib.error.URLError):
@@ -259,6 +264,8 @@ def _blocked_by(body: bytes) -> str:
     for name, rx in _BLOCK_MARKERS:
         if rx.search(body):
             return name
+    if len(body) < 10_000 and _INCAPSULA_SMALL.search(body):
+        return "Imperva Incapsula challenge"
     return ""
 
 
@@ -466,6 +473,31 @@ def _hand_off(ctx: dict, ch: dict, reason: str, kind: str = "browse", path=None,
         entry["size"] = size
     ctx.setdefault("user_checks" if kind == "user" else "agent_checks", []).append(entry)
     _set_outcome(ctx, ch, "handed_off")
+
+
+AGENT_CHECK_REASON = ("covers asks for more than the watched page (such as linked pages), so the agent checks it "
+                      "on every run that checks this channel")
+
+
+def _agent_check(ch: dict, ctx: dict) -> None:
+    """agent_check = "always": the channel's covers asks the agent for more than scan.py can do
+    (such as pages linked from the watched page), so hand it over on every run that checks the channel:
+    every scan without a state file, and with one, every run its frequency schedules (the first run always).
+    One entry per channel: an existing browse entry gains the reason, and a read entry becomes
+    browse (keeping its path, so the agent reads that text and opens only what covers adds)."""
+    if ch.get("agent_check") != "always" or ctx.get("check_mode"):
+        return
+    for e in ctx.get("agent_checks", []):
+        if e["id"] == ch["id"]:
+            e["kind"] = "browse"
+            if AGENT_CHECK_REASON not in e["reason"]:
+                e["reason"] = f"{e['reason']}; {AGENT_CHECK_REASON}"
+            return
+    url = ch.get("url", "")
+    ctx["log"].append(f"{ch['id']}: check manually: {AGENT_CHECK_REASON}. {url}".rstrip())
+    ctx.setdefault("agent_checks", []).append(
+        {"id": ch["id"], "name": ch.get("name", ch["id"]), "url": url, "covers": ch.get("covers", ""),
+         "reason": AGENT_CHECK_REASON, "kind": "browse"})
 
 
 # ------------------------------------------------------------------ handlers
@@ -1184,7 +1216,16 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     if not _allowed(url, ch, prof, ctx):
         return []
     from playwright.sync_api import sync_playwright
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
     timeout = int(ch.get("timeout_ms", 90000))
+
+    def challenged(who: str) -> list:
+        # Which sites answer with a bot-protection screen depends on the network the agent runs
+        # on, so this is a hand-off for the agent's own browser tool, not a failure. Repeated
+        # challenges are counted in cmd_scan (state "challenges", failing kind "challenge").
+        ctx.setdefault("challenged", set()).add(ch["id"])
+        _hand_off(ctx, ch, f"the rendered page answered a bot-protection screen ({who})")
+        return []
     try:
         with sync_playwright() as pw:
             try:
@@ -1194,8 +1235,20 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                                    "python3 -m playwright install chromium")
                 return []
             page = browser.new_page(user_agent=UA)
-            resp = page.goto(url, wait_until="networkidle", timeout=timeout)
+            # Wait for the load event, then give network idle a short chance: pages with tracking
+            # scripts that poll never reach network idle.
+            resp = page.goto(url, wait_until="load", timeout=timeout)
             status = resp.status if resp else None
+            if resp is not None:
+                _NET["any_success"] = True  # the server answered, so the network works
+            try:
+                page.wait_for_load_state("networkidle", timeout=min(10000, timeout))
+            except PlaywrightTimeout:
+                pass
+            who = _blocked_by(page.content().encode("utf-8", "replace"))
+            if who:
+                browser.close()
+                return challenged(who)
             if status is None or status >= 400:
                 browser.close()
                 ctx["log"].append(f"{ch['id']}: rendering failed: HTTP {status if status else 'no response'}")
@@ -1214,9 +1267,7 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             who = _blocked_by(html_text.encode("utf-8", "replace"))
             if who:
                 browser.close()
-                ctx["log"].append(f"{ch['id']}: rendering failed: blocked by bot protection ({who})")
-                _set_outcome(ctx, ch, "failed")
-                return []
+                return challenged(who)
             title = page.title()
             text = page.inner_text("body")
             links = page.eval_on_selector_all("a", "els => els.map(e => [e.href, (e.innerText || '').trim()])")
@@ -1392,6 +1443,8 @@ def cmd_plan(prof: dict, args) -> int:
             means = MEANS_LABEL["browser-watch"]
         if ch.get("means") in ("email", "alert") and ch.get("senders"):
             means += f" from {', '.join(ch['senders'])}"
+        if ch.get("agent_check") == "always" and ch.get("handler"):
+            means += " + agent check on every run"
         print(f"| {ch.get('name', ch['id'])} | {ch.get('covers', '')} | {means} | {ch.get('frequency', 'each scan')} | {channel_status(ch)} |")
     blind = [c for c in prof["channel"] if c.get("enabled", True) and not c.get("covers")
              and (c.get("handler") == "page" or _is_browser_watch(c))]
@@ -1400,6 +1453,12 @@ def cmd_plan(prof: dict, args) -> int:
         print("The agent judges a watched page against its channel's covers, so write one for each:")
         for c in blind:
             print(f"- {c.get('name', c['id'])} ({c['id']})")
+    odd = [c for c in prof["channel"] if "agent_check" in c and c["agent_check"] != "always"]
+    if odd:
+        print("\n## Unknown agent_check values\n")
+        print('Only agent_check = "always" is understood; these are ignored until fixed:')
+        for c in odd:
+            print(f"- {c.get('name', c['id'])} ({c['id']}): agent_check = {c['agent_check']!r}")
     todo = [c for c in prof["channel"] if c.get("enabled", True) and c.get("means") in ("email", "alert")
             and not c.get("senders")]
     if todo:
@@ -1577,7 +1636,10 @@ def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -
         advice = {"refused": "this agent's network refuses the site: consider a browser check-in",
                   "blocked": "bot protection: consider a browser check-in",
                   "error": "the site did not answer or returned an error",
-                  "thin": 'the page looks built by JavaScript: try handler = "browser"'}
+                  "thin": 'the page looks built by JavaScript: try handler = "browser"',
+                  "challenge": "the site answers scan.py's rendering with a bot-protection screen every run "
+                               "from here; if the agent's own browser tool is also blocked, make it a browser "
+                               "check-in in this profile"}
         for f in ctx["failing_channels"]:
             lines.append(f"- {f['name']}: {f['count']} scans in a row since {f['since']} "
                          f"({advice.get(f['kind'], f['kind'])}). {f['url']}")
@@ -1687,6 +1749,7 @@ def cmd_scan(prof: dict, args) -> int:
     ctx["state"], ctx["stateful"] = state, bool(args.state)
     items, manual = [], []
     failed, blocked, refused, thin = [], [], [], []
+    ran_ok, challenge_runs = [], {}  # applied to state once the run knows the network was up
     today = _today().isoformat()
     ctx["pages_dir"] = _prepare_pages_dir(args.out_dir, today)
     for ch in prof["channel"]:
@@ -1719,7 +1782,8 @@ def cmd_scan(prof: dict, args) -> int:
         new_log = ctx["log"][n0:]
         outcome = ctx.get("outcome", {}).get(ch["id"])
         kind = "error"
-        if any("blocked by bot protection" in m for m in new_log):
+        did_fail = channel_failed(got, new_log, outcome)
+        if did_fail and any("blocked by bot protection" in m for m in new_log):
             blocked.append(ch)
             kind = "blocked"
         if any(REFUSED_NOTE in m for m in new_log):
@@ -1732,7 +1796,15 @@ def cmd_scan(prof: dict, args) -> int:
             rec.setdefault("thin_since", today)
         if outcome == "thin":
             thin.append(ch["id"])
-        if channel_failed(got, new_log, outcome):
+        # A challenge streak counts rendered runs answered by a bot-protection screen. A run that
+        # ended well clears it; a failed run (counted by "failures") leaves it alone.
+        if ch["id"] in ctx.get("challenged", set()):
+            challenge_runs[ch["id"]] = "challenge"
+        elif not did_fail:
+            challenge_runs[ch["id"]] = "clear"
+        if not did_fail and outcome != "thin":
+            _agent_check(ch, ctx)
+        if did_fail:
             failed.append(ch["id"])  # not marked as run, so it is retried next time
             # Count failed scans in a row, so a channel that keeps failing is raised with the user
             # while it is still retried every run.
@@ -1741,8 +1813,7 @@ def cmd_scan(prof: dict, args) -> int:
                      error=next((m for m in reversed(new_log) if _FAIL_RX.search(m)), "")[:300])
             state["failures"][ch["id"]] = f
         else:
-            state.setdefault("last_run", {})[ch["id"]] = today
-            state.get("failures", {}).pop(ch["id"], None)
+            ran_ok.append(ch["id"])
 
     # Page-watch items stand for a page, not an opportunity: never merge them with other records.
     items = dedupe([r for r in items if not r.get("watch")]) + [r for r in items if r.get("watch")]
@@ -1784,6 +1855,21 @@ def cmd_scan(prof: dict, args) -> int:
     network_down = bool(failed) and not items and not _NET["any_success"] and not _NET["refused_hosts"]
     if network_down:
         ctx["agent_checks"], ctx["user_checks"] = [], []
+    else:
+        # Only a run with a working network counts as a run: after a network-down run the
+        # channels stay due, and their failure and challenge streaks are kept.
+        for cid in ran_ok:
+            state.setdefault("last_run", {})[cid] = today
+            state.get("failures", {}).pop(cid, None)
+        for cid, what in challenge_runs.items():
+            if what == "challenge":
+                c = state.setdefault("challenges", {}).get(cid) or {"count": 0, "since": today}
+                c.update(count=c["count"] + 1, last=today)
+                state["challenges"][cid] = c
+            else:
+                state.get("challenges", {}).pop(cid, None)
+        if "challenges" in state and not state["challenges"]:
+            del state["challenges"]
     handed = {e["id"] for e in ctx.get("agent_checks", []) + ctx.get("user_checks", [])}
     ctx["failed_channels"] = failed
     ctx["failed_banner"] = [cid for cid in failed if cid not in handed]
@@ -1801,9 +1887,16 @@ def cmd_scan(prof: dict, args) -> int:
                      count=rec["thin_streak"], since=rec.get("thin_since", today), kind="thin")
                 for cid, rec in sorted(state.get("pages", {}).items())
                 if cid in thin and int(rec.get("thin_streak", 0)) >= 2] if args.state else []
+    # Rendered pages that answer a bot-protection screen run after run are handed off each time,
+    # not failed, so they are raised here on their own (threshold 3).
+    failing += [dict(id=cid, name=by_id.get(cid, {}).get("name", cid), url=by_id.get(cid, {}).get("url", ""),
+                     count=c["count"], since=c.get("since", today), kind="challenge")
+                for cid, c in sorted(state.get("challenges", {}).items())
+                if challenge_runs.get(cid) == "challenge" and c["count"] >= 3] if args.state and not network_down else []
     ctx["failing_channels"] = failing
     for f in failing:
-        ctx["log"].append(f"{f['id']}: failed {f['count']} scans in a row (since {f['since']}, {f['kind']})")
+        verb = "answered a bot-protection screen" if f["kind"] == "challenge" else "failed"
+        ctx["log"].append(f"{f['id']}: {verb} {f['count']} scans in a row (since {f['since']}, {f['kind']})")
     if failed:
         ctx["log"].append(f"failed channels (retried next run): {', '.join(failed)}")
     if network_down:

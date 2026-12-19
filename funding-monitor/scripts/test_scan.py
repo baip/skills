@@ -337,6 +337,179 @@ class PlanAndCheck(Base):
         self.assertIn("Page watches with no covers text", buf.getvalue())
 
 
+class Markers(unittest.TestCase):
+    def test_cloudflare_detection_script_is_not_a_challenge(self):
+        body = page("Moore Foundation", FILLER + '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>')
+        self.assertEqual(scan._blocked_by(body.encode()), "")
+        self.assertEqual(scan._blocked_by(b"<html><head><title>Just a moment...</title></head></html>"),
+                         "Cloudflare challenge")
+        self.assertEqual(scan._blocked_by(b"<script>window._cf_chl_opt={}</script>"), "Cloudflare challenge")
+
+    def test_plain_akamai_reference(self):
+        body = (b"<HTML><HEAD>\n<TITLE>Access Denied</TITLE>\n</HEAD><BODY>\n<H1>Access Denied</H1>\n"
+                b"You don't have permission to access this page.<P>\nReference 0.cf1b2c3d.1766140000.abcdef\n</BODY></HTML>")
+        self.assertEqual(scan._blocked_by(body), "Akamai access denial")
+
+    def test_incapsula_resource_only_in_small_pages(self):
+        small = b'<html><head></head><body><script src="/_Incapsula_Resource?SWJIYLWA=1"></script></body></html>'
+        self.assertEqual(scan._blocked_by(small), "Imperva Incapsula challenge")
+        large = page("ACS", FILLER * 20 + '<script src="/_Incapsula_Resource?SWJIYLWA=1"></script>').encode()
+        self.assertGreater(len(large), 10_000)
+        self.assertEqual(scan._blocked_by(large), "")
+        self.assertEqual(scan._blocked_by(b"<p>Incapsula incident ID: 123</p>"), "Imperva Incapsula challenge")
+
+
+class ScriptedBlocks(Base):
+    def test_page_with_detection_script_is_watched(self):
+        PAGES["/m"] = (200, page("Moore", FILLER + '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'))
+        _, summary, items = self.run_scan(profile(channel("m", "/m")))
+        self.assertEqual(summary["blocked_channels"], [])
+        self.assertEqual(items[0]["doc_type"], "page now watched")
+
+    def test_scripted_challenge_stays_blocked_and_failed(self):
+        PAGES["/c"] = (403, "<html><head><title>Just a moment...</title></head><body>checking</body></html>")
+        _, summary, _ = self.run_scan(profile(channel("c", "/c")))
+        self.assertEqual(summary["blocked_channels"], ["c"])
+        self.assertEqual(summary["failed_channels"], ["c"])
+
+
+FAKE = {}  # channel id -> "challenge", "ok" or "fail": what the fake handler does on its next run
+
+
+def h_fake(ch, prof, ctx):
+    """Stands in for a rendered channel, so the bookkeeping in cmd_scan is tested without Chromium."""
+    what = FAKE.get(ch["id"], "ok")
+    if what == "challenge":
+        ctx.setdefault("challenged", set()).add(ch["id"])
+        scan._hand_off(ctx, ch, "the rendered page answered a bot-protection screen (Test challenge)")
+    elif what == "fail":
+        ctx["log"].append(f"{ch['id']}: rendering failed: HTTP 503")
+        scan._set_outcome(ctx, ch, "failed")
+    else:
+        scan._NET["any_success"] = True
+        scan._set_outcome(ctx, ch, "ok")
+    return []
+
+
+class Bookkeeping(Base):
+    def setUp(self):
+        super().setUp()
+        scan.HANDLERS["fake"] = h_fake
+        FAKE.clear()
+
+    def tearDown(self):
+        scan.HANDLERS.pop("fake", None)
+        super().tearDown()
+
+    def fake(self, cid, **kw):
+        return channel(cid, "/unused", handler="fake", **kw)
+
+    def kinds(self, summary):
+        return [(f["id"], f["kind"]) for f in summary["failing_channels"]]
+
+    def test_challenge_is_handed_off_and_counted(self):
+        FAKE["s"] = "challenge"
+        prof = profile(self.fake("s"))
+        for run in range(3):
+            scan._NET.update(any_success=False)
+            _, summary, _ = self.run_scan(prof)
+            self.assertEqual(summary["failed_channels"], [])
+            self.assertEqual(summary["blocked_channels"], [])
+            self.assertEqual([e["kind"] for e in summary["agent_checks"]], ["browse"])
+            self.assertEqual(self.state()["last_run"]["s"], TODAY.isoformat())
+            self.assertEqual(self.state()["challenges"]["s"]["count"], run + 1)
+        self.assertEqual(self.kinds(summary), [("s", "challenge")])
+        md = (self.dir / "out" / f"funding-scan-{TODAY.isoformat()}.md").read_text()
+        self.assertIn("browser check-in in this profile", md)
+        FAKE["s"] = "ok"
+        _, summary, _ = self.run_scan(prof)
+        self.assertEqual(self.kinds(summary), [])
+        self.assertNotIn("challenges", self.state())
+
+    def test_failed_run_keeps_the_challenge_count(self):
+        prof = profile(self.fake("s"))
+        for what in ("challenge", "challenge", "fail", "challenge"):
+            FAKE["s"] = what
+            _, summary, _ = self.run_scan(prof)
+        self.assertEqual(self.state()["challenges"]["s"]["count"], 3)
+        self.assertEqual(self.kinds(summary), [("s", "challenge")])
+
+    def test_not_due_keeps_the_challenge_count(self):
+        FAKE["s"] = "challenge"
+        prof = profile(self.fake("s", frequency="weekly"))
+        self.run_scan(prof)
+        FAKE["s"] = "ok"
+        _, summary, _ = self.run_scan(prof)  # same day: not due
+        self.assertTrue(any("not due" in m for m in summary["log"]))
+        self.assertEqual(self.state()["challenges"]["s"]["count"], 1)
+
+    def network_down_run(self, prof):
+        dead = {"id": "dead", "name": "dead", "means": "page", "handler": "page",
+                "url": f"http://127.0.0.1:{closed_port()}/x", "covers": "x"}
+        FAKE["quiet"] = "quiet"  # returns nothing and sets no outcome and no network success
+        prof["channel"].append(dead)
+        return self.run_scan(prof)
+
+    def test_network_down_does_not_count_as_a_run(self):
+        FAKE["s"] = "challenge"
+        self.run_scan(profile(self.fake("s")))
+        st = self.state()
+        st["failures"] = {"quiet": {"count": 2, "since": "2027-01-01", "kind": "error"}}
+        st["last_run"].pop("s")
+        (self.dir / "state.json").write_text(json.dumps(st))
+        scan.HANDLERS["fake"] = lambda ch, prof, ctx: []
+        code, summary, _ = self.network_down_run(profile(self.fake("s"), self.fake("quiet")))
+        self.assertEqual(code, 2)
+        st = self.state()
+        self.assertNotIn("s", st["last_run"])
+        self.assertNotIn("quiet", st["last_run"])
+        self.assertEqual(st["failures"]["quiet"]["count"], 2)
+        self.assertEqual(st["challenges"]["s"]["count"], 1)
+
+    def test_agent_check_with_state(self):
+        PAGES["/p"] = (200, page("Prog", FILLER))
+        prof = profile(channel("p", "/p", agent_check="always"))
+        _, summary, items = self.run_scan(prof)
+        [entry] = summary["agent_checks"]
+        self.assertEqual(entry["kind"], "browse")
+        self.assertIn("covers asks for more", entry["reason"])
+        self.assertEqual([i["doc_type"] for i in items], ["page now watched"])
+        _, summary, items = self.run_scan(prof)  # unchanged page: still handed over
+        self.assertEqual(items, [])
+        self.assertEqual(len(summary["agent_checks"]), 1)
+
+    def test_agent_check_without_state_keeps_the_path(self):
+        PAGES["/p"] = (200, page("Prog", FILLER))
+        _, summary, _ = self.run_scan(profile(channel("p", "/p", agent_check="always")), state=False)
+        [entry] = summary["agent_checks"]
+        self.assertEqual(entry["kind"], "browse")
+        self.assertTrue(Path(entry["path"]).exists())
+        self.assertIn("covers asks for more", entry["reason"])
+
+    def test_agent_check_not_when_not_due_or_failed(self):
+        PAGES["/p"] = (200, page("Prog", FILLER))
+        prof = profile(channel("p", "/p", agent_check="always", frequency="weekly"))
+        self.run_scan(prof)
+        _, summary, _ = self.run_scan(prof)
+        self.assertEqual(summary["agent_checks"], [])
+        _, summary, _ = self.run_scan(profile(channel("x", "/missing", agent_check="always")))
+        self.assertEqual(summary["failed_channels"], ["x"])
+        self.assertEqual(summary["agent_checks"], [])
+
+    def test_agent_check_in_check_and_plan(self):
+        PAGES["/p"] = (200, page("Prog", FILLER))
+        ch = channel("p", "/p", agent_check="always")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            scan.cmd_check(profile(ch), argparse.Namespace(channel=None, blocked=False))
+        self.assertIn("WATCHABLE", buf.getvalue())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            scan.cmd_plan(profile(ch, channel("q", "/q", agent_check=True)), argparse.Namespace())
+        self.assertIn("+ agent check on every run", buf.getvalue())
+        self.assertIn("Unknown agent_check values", buf.getvalue())
+
+
 _playwright_available = scan.playwright_available
 
 
@@ -364,11 +537,42 @@ class Rendered(Base):
         _, summary, items = self.run_scan(profile(channel("r", "/missing", handler="browser", wait_ms=0)))
         self.assertEqual((items, summary["failed_channels"]), ([], ["r"]))
 
-    def test_rendered_challenge_fails_as_blocked(self):
-        PAGES["/c"] = (200, "<html><head><title>Just a moment...</title></head><body>checking</body></html>")
-        _, summary, _ = self.run_scan(profile(channel("c", "/c", handler="browser", wait_ms=0)))
-        self.assertEqual(summary["failed_channels"], ["c"])
-        self.assertEqual(summary["blocked_channels"], ["c"])
+    def test_rendered_challenge_is_handed_off(self):
+        PAGES["/c"] = (403, "<html><head><title>Just a moment...</title></head><body>checking</body></html>")
+        prof = profile(channel("c", "/c", handler="browser", wait_ms=0))
+        for _ in range(3):
+            _, summary, _ = self.run_scan(prof)
+            self.assertEqual((summary["failed_channels"], summary["blocked_channels"]), ([], []))
+            self.assertIn("bot-protection screen", summary["agent_checks"][0]["reason"])
+            self.assertFalse(any("blocked by bot protection" in m for m in summary["log"]))
+        self.assertEqual(self.state()["last_run"]["c"], TODAY.isoformat())
+        self.assertEqual([(f["id"], f["kind"]) for f in summary["failing_channels"]], [("c", "challenge")])
+
+    def test_rendered_akamai_403_is_handed_off(self):
+        PAGES["/a"] = (403, "<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD><BODY><H1>Access Denied</H1>"
+                            "Reference 0.cf1b2c3d.1766140000.abcdef</BODY></HTML>")
+        _, summary, _ = self.run_scan(profile(channel("a", "/a", handler="browser", wait_ms=0)))
+        self.assertEqual(summary["failed_channels"], [])
+        self.assertEqual([e["kind"] for e in summary["agent_checks"]], ["browse"])
+
+    def test_rendered_bare_503_fails(self):
+        PAGES["/u"] = (503, "<html><body>Service unavailable</body></html>")
+        _, summary, _ = self.run_scan(profile(channel("u", "/u", handler="browser", wait_ms=0)))
+        self.assertEqual(summary["failed_channels"], ["u"])
+
+    def test_rendered_detection_script_is_watched(self):
+        PAGES["/m"] = (200, page("Moore", FILLER + '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'))
+        _, summary, items = self.run_scan(profile(channel("m", "/m", handler="browser", wait_ms=0)))
+        self.assertEqual(summary["blocked_channels"], [])
+        self.assertEqual([i["doc_type"] for i in items], ["page now watched"])
+
+    def test_page_that_never_goes_idle_is_watched(self):
+        PAGES["/busy"] = (200, page("Busy", FILLER + "<script>setInterval(() => fetch('/poll'), 200)</script>"))
+        PAGES["/poll"] = (200, "ok")
+        ch = channel("b", "/busy", handler="browser", wait_ms=0, timeout_ms=5000)
+        _, summary, items = self.run_scan(profile(ch))
+        self.assertEqual(summary["failed_channels"], [])
+        self.assertEqual([i["doc_type"] for i in items], ["page now watched"])
 
 
 if __name__ == "__main__":

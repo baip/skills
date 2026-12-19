@@ -560,8 +560,10 @@ enabled = false
 tags = ["physical sciences", "space", "foundation"]
 
 # Named programs: foundations, societies and companies. Selection and eligibility notes are in
-# references/foundations.md. Sites that block scripts are browser check-ins (check_in_browser),
-# shown as reminders from a month before their calls usually open through their deadlines.
+# references/foundations.md. A site that blocks scripts is a rendered page watch when the agent's
+# own browser tool loads it, and a browser check-in (check_in_browser) only when that tool is
+# blocked too. Check-ins are shown as reminders from a month before their calls usually open
+# through their deadlines.
 
 [[channel]]
 id = "program-keck"
@@ -642,13 +644,12 @@ tags = ["chemistry", "foundation", "texas only"]
 [[channel]]
 id = "program-acs-prf"
 name = "ACS Petroleum Research Fund"
-covers = "ACS PRF Doctoral New Investigator and New Directions grants, two cycles a year (due October 15 and March 15). The ACS site blocks scripts, so check it in your own browser"
-means = "manual"
-check_in_browser = true
+covers = "ACS Petroleum Research Fund Doctoral New Investigator and New Directions grants, two submission windows a year. Report the grant types shown, the submission windows exactly as shown, and whether proposals are currently being accepted."
+means = "browser"
+handler = "browser"
 url = "https://www.acs.org/funding/grants/petroleum-research-fund.html"
 agency = "American Chemical Society"
-months = [1, 2, 3, 8, 9, 10]
-frequency = "monthly"
+frequency = "weekly"
 enabled = false
 tags = ["chemistry", "materials", "energy", "society"]
 
@@ -681,29 +682,28 @@ tags = ["chemistry", "biomedical", "physical sciences", "foundation"]
 [[channel]]
 id = "foundation-moore"
 name = "Gordon and Betty Moore Foundation (open calls)"
-covers = "Moore Foundation calls and new programs, for example in experimental physics and quantum materials. Moore Inventor Fellows ended after the 2025 cohort. The site blocks scripts, so check it in your own browser"
-means = "manual"
-check_in_browser = true
+covers = "Moore Foundation calls and new programs. Check the homepage for open calls and announcements, then the science programs page at https://www.moore.org/programs/science, then follow the link for every initiative listed there and check each initiative page for an open call, application window, or deadline. Initiatives change over time, so take the list from the science page on each check. An open call can sit on an initiative page without being shown on the science page. Moore Inventor Fellows ended after the 2025 cohort, so its listing is not an open call."
+means = "browser"
+handler = "browser"
+agent_check = "always"           # covers asks for the science page and every initiative page
 url = "https://www.moore.org/"
 agency = "Gordon and Betty Moore Foundation"
-months = [1, 4, 7, 10]           # no fixed season, so a quarterly look
-frequency = "monthly"
+frequency = "weekly"
 enabled = false
 tags = ["physical sciences", "foundation"]
 
 [[channel]]
 id = "program-sony-research-award"
 name = "Sony Research Award Program (Focused Research Award)"
-covers = "Sony Focused Research Awards on Sony-chosen themes, US, Canada, India and listed European countries. The site blocks scripts, so check it in your own browser"
-means = "manual"
-check_in_browser = true
+covers = "Sony Faculty Innovation Award and Focused Research Award on Sony-chosen themes, US, Canada, India and listed European countries. Report the program year shown, the proposal opening and closing dates, the award types and amounts, and any research themes shown. Flag a new cycle as soon as dates for a new program year appear."
+means = "browser"
+handler = "browser"
 # Optional, off by default: only the user may opt in. Sends browser-style request headers
-# (see references/channels.md, "Optional request headers"), with handler = "page" in place of means = "manual".
+# (see references/channels.md, "Optional request headers"), with handler = "page" in place of the rendered page watch (headers do not apply to rendering).
 # headers = "browser-navigation"
 url = "https://www.sony.com/en/SonyInfo/research-award-program/"
 agency = "Sony Group Corporation"
-months = [6, 7, 8, 9]            # from a month before the call opens
-frequency = "monthly"
+frequency = "weekly"
 enabled = false
 tags = ["computing", "industry"]
 
