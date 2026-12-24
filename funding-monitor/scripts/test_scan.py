@@ -312,6 +312,22 @@ class WebListing(Base):
         self.assertEqual(items, [])
         self.assertEqual(summary["agent_checks"], [])
 
+    def test_section_dates_that_are_not_posting_dates_are_not_shown_as_posted(self):
+        PAGES["/l"] = (200, page("L", '<h3>January 5, 2027</h3><a href="/opp/1">Research grant opportunity number one</a>'
+                                      '<p>March 1, 2027</p><a href="/opp/2">Research grant opportunity number two</a>'))
+        for flag, posted in ((True, "January 5, 2027"), (False, "")):  # a date after today is a deadline
+            ch = channel("l", "/l", handler="web", link_pattern="/opp/", use_section_dates=flag)
+            self.assertEqual([r["posted"] for r in self.run_scan(profile(ch), state=False)[2]], [posted, ""])
+
+    def test_a_channel_without_an_address_fails(self):
+        _, summary, _ = self.run_scan(profile(dict(channel("l", "/l", handler="web"), url=""), channel("m", "/m", handler="web")))
+        self.assertEqual([summary["failed_channels"][0], summary["agent_checks"]], ["l", []])
+
+    def test_short_page_without_matches_is_a_hand_off(self):
+        PAGES["/l"] = (200, page("L", "Site under maintenance"))
+        _, summary, _ = self.run_scan(profile(channel("l", "/l", handler="web", link_pattern="/opp/")))
+        self.assertEqual(len(summary["agent_checks"]), 1)
+
     def test_no_match_at_all_is_a_hand_off(self):
         PAGES["/l"] = (200, self.listing('<a href="/about">About this office and its staff</a>'))
         ch = channel("l", "/l", handler="web", link_pattern="/opp/")
@@ -332,6 +348,98 @@ def sitemap(entries, tag="url", cdata=False):
                    + f"<image:image><image:loc>{w(BASE + '/img.jpg')}</image:loc></image:image></{tag}>\n"
                    for path, mod in entries)
     return f'<?xml version="1.0" encoding="UTF-8"?>\n<{root}>\n{rows}</{root}>'
+
+
+class Sponsors(Base):
+    """Lists that print the sponsor before its calls, as some research-office pages do."""
+
+    def texts(self, html, **kw):
+        PAGES["/list"] = (200, html)
+        return {r["title"]: r["text"] for r in self.run_scan(profile(channel("w", "/list", handler="web", link_pattern="/opp/", **kw)), state=False)[2]}
+
+    def test_sponsor_between_lists_goes_to_the_next_call(self):
+        li = '<ol><li><a href="/opp/{0}">Call number {0} of the week</a></li></ol>'
+        t = self.texts("<p>Defense</p>" + li.format(1) + "<p><b>Air Force</b><br>Research Office</p>" + li.format(2)
+                       + "<p><b>Applications due:</b> March 1, 2027</p>" + li.format(3) + '<ul><li>Two years</li></ul><p>For groups</p>' + li.format(4))
+        self.assertEqual([" ".join(x.split()) for x in t.values()], ["", "Air Force Research Office Applications due: March 1, 2027", "", "Two years For groups"])
+
+    def test_a_list_of_skipped_links_adds_nothing_to_the_call_before_it(self):
+        lists = '<ol><li><a href="/opp/1">Call number 1 of the week</a></li></ol><p>{}</p><ol><li><a href="/topic/1">A topic of open interest</a> (NIA)</li></ol>'
+        self.assertEqual(self.texts(lists.format("Institutes of Health")), {"Call number 1 of the week": ""})
+        t = self.texts('<a href="/opp/1">Call number 1 of the week</a><p>Apply through <a href="/portal">the portal</a> by January 25, 2027</p>')
+        self.assertIn("January 25, 2027", t["Call number 1 of the week"])
+
+    def test_sponsor_on_the_line_of_the_posting_date_goes_to_the_next_call(self):
+        row = ('<div><div class="s"><b>{1} <span>(Posted: <time>January 8, 2027</time>)</span></b></div>'
+               '<h2><a href="/opp/{0}">Call number {0} of the week</a></h2><p><b>Deadline:</b> March {0}, 2027</p></div>')
+        html = row.format(1, "Leap Fund") + row.format(2, "Simons Fund")
+        t = self.texts(html)
+        self.assertNotIn("Simons", t["Call number 1 of the week"])
+        self.assertIn("Simons Fund", t["Call number 2 of the week"])
+        self.assertIn("March 1, 2027", t["Call number 1 of the week"])
+
+    def test_sponsor_and_posting_date_below_the_title_stay_with_it(self):
+        call = '<h2><a href="/opp/{0}">Call number {0} of the week</a></h2>'
+        for row, more in (("<article>" + call + "<p><span>{1}</span> <span>January {0}, 2027</span></p></article>", '<p>Updated:</p><p>January 9, 2027</p><a href="/about">About</a>'),
+                          ("<li>" + call + "<div>{1} <time>January {0}, 2027</time></div>", ""),
+                          ("<article>" + call + '<ul><li><a href="/tag/x">Chemistry</a></li></ul><p>{1}, January {0}, 2027</p></article>', ""),
+                          (call + "<p>{1} <span>January {0}, 2027</span></p>", "")):
+            t = self.texts(more + "".join(row.format(n, s) for n, s in ((9, "Mellon"), (5, "Luce"), (4, "Teagle"))))
+            for n, s in ((9, "Mellon"), (5, "Luce"), (4, "Teagle")):
+                self.assertEqual([x for x in ("Mellon", "Luce", "Teagle") if x in t[f"Call number {n} of the week"]], [s], row)
+
+    def test_lines_below_the_titles_under_a_dated_heading(self):
+        t = self.texts("<p>January 9, 2027</p>" + "".join(f'<div><a href="/opp/{n}">Call number {n} of the week</a></div><div>{s} <i>January {n}, 2027</i></div>'
+                                                          for n, s in ((9, "Mellon"), (5, "Luce"))))
+        self.assertEqual(list(t.values()), ["Mellon January 9, 2027", "Luce January 5, 2027"])
+
+    def test_lines_above_the_titles_with_a_date_at_the_foot(self):
+        t = self.texts("<div>" + "".join(f'<p>{s} <i>January {n}, 2027</i></p><p><a href="/opp/{n}">Call number {n} of the week</a></p>'
+                                         for n, s in ((9, "Mellon"), (5, "Luce"))) + "</div><p>Page updated <i>January 9, 2027</i></p>")
+        self.assertEqual([t[f"Call number {n} of the week"][:20] for n in (9, 5)], ["", "Luce January 5, 2027"])
+
+    def test_indentation_does_not_cost_a_row_its_columns(self):
+        gap = "\n" + " " * 40
+        row = '<tr>{2}<td>{2}{1}{2}</td>{2}<td>{2}Due March {0}, 2027{2}</td>{2}<td>{2}<a href="/opp/{0}">Call number {0} of the week</a></td></tr>'
+        t = self.texts("<table>" + "".join(row.format(n, s, gap) for n, s in ((9, "Mellon"), (5, "Luce"))) + "</table>")
+        self.assertEqual(list(t.values()), ["Mellon Due March 9, 2027", "Luce Due March 5, 2027"])
+
+    def test_a_heading_under_the_title_is_part_of_the_entry(self):
+        card = '<div><h3><a href="/opp/{0}">Call number {0} of the week</a></h3><h4>{1}</h4><p>Deadline: March {0}, 2027</p></div>'
+        t = self.texts("".join(card.format(n, s) for n, s in ((9, "Mellon"), (5, "Luce"))) + "<h3>Contact</h3><p>Write to us</p>")
+        self.assertEqual(list(t.values()), ["Mellon Deadline: March 9, 2027", "Luce Deadline: March 5, 2027"])
+
+    def test_a_late_deadline_in_a_long_entry_is_read(self):
+        steps = "".join(f"<p>Submission Deadline for Phase {n} Applications: May {n}, 2026, at 11:59 PM Eastern</p>" for n in range(1, 8))
+        t = self.texts(f'<a href="/opp/1">Call number 1 of the week</a>{steps}<p>Submission Deadline for Phase 8 Applications: May 8, 2027</p>')
+        self.assertTrue(t["Call number 1 of the week"].endswith("May 8, 2027"))
+
+    def test_text_without_a_link_does_not_pile_up(self):
+        for before in ('<ul><li><a href="/opp/1">Call number 1 of the week</a></li></ul>', "<table><tr>"):
+            p = scan._Links()
+            p.feed(before + "<p>Some words</p>" * 1000)
+            self.assertLess(len(p._ahead_text + p._row_text), 700)
+
+    def test_deadline_in_text_that_is_not_captured_is_not_used(self):
+        PAGES["/list"] = (200, "".join(f'<p>Deadline: March {n}, 2027</p><a href="/opp/{n}">Call number {n} of the week</a>' for n in (3, 4)))
+        for capture, close in ((True, ["Deadline: March 4, 2027", ""]), (False, ["", ""])):
+            ch = channel("w", "/list", handler="web", link_pattern="/opp/", capture_context=capture)
+            self.assertEqual([r["close"] for r in self.run_scan(profile(ch), state=False)[2]], close)
+
+    def test_a_passed_deadline_stays_with_its_call(self):
+        html = "".join(f'<h3><a href="/opp/{n}">Call number {n} of the week</a></h3><div>Closing</div><div>January {n}, 2027</div>' for n in (1, 2))
+        self.assertIn("January 1, 2027", self.texts(html, use_section_dates=False)["Call number 1 of the week"])
+
+    def test_a_call_added_late_under_an_earlier_date_is_new(self):
+        li = '<li><a href="/opp/{0}">Call number {0} of the week</a></li>'
+        old = "<h3>January 4, 2027</h3><ul>{}</ul><h3>December 21, 2026</h3><ul>" + li.format(9) + "</ul>"
+        prof = profile(channel("w", "/list", handler="web", link_pattern="/opp/"))
+        PAGES["/list"] = (200, old.format(li.format(1)))
+        self.assertEqual(len(self.run_scan(prof)[2]), 1)
+        scan._today, scan._now = lambda: TODAY + dt.timedelta(7), lambda: dt.datetime(2027, 1, 17, 9)
+        PAGES["/list"] = (200, old.format(li.format(1) + li.format(2)))
+        self.assertEqual([r["url"][-1] for r in self.run_scan(prof)[2]], ["2"])
+        self.assertEqual(self.run_scan(prof, all_channels=True)[2], [])
 
 
 class Sitemap(Base):
@@ -682,6 +790,22 @@ FEED = ("<rss><channel><item><title>{title}</title><link>{link}</link><pubDate>F
 
 
 class Robustness(Base):
+    def test_one_bad_value_does_not_stop_the_scan(self):
+        PAGES["/good"] = (200, FEED.format(title="Materials research call", link="http://x/1"))
+        PAGES["/sitemap.xml"] = (200, sitemap([("/a/", "0000-00-00")]))
+        PAGES["/a/"] = (200, page("A", FILLER))
+        PAGES["/feed"] = (200, "<rss><channel><item><title>Odd date</title><link>http://x/2</link>"
+                               "<pubDate>2027-02-30</pubDate></item></channel></rss>")
+        PAGES["/list"] = (200, '<a href="http://[bad/opp/">Broken link with a long text</a>'
+                               '<a href="/opp/1">Opportunity number one is here</a>')
+        PAGES["/watch"] = (200, page("W", FILLER + "<p>Proposals due 2027-02-30</p>"))
+        prof = profile(channel("s", "/sitemap.xml", handler="sitemap", page_delay=0), channel("f", "/feed", handler="rss"),
+                       channel("w", "/list", handler="web", link_pattern="/opp/"), channel("p", "/watch"),
+                       channel("good", "/good", handler="rss"))
+        code, summary, items = self.run_scan(prof)
+        self.assertEqual((code, summary["failed_channels"]), (0, []))
+        self.assertEqual({r["channel"] for r in items}, {"s", "f", "w", "p", "good"})
+
     def test_handler_error_fails_only_its_channel(self):
         PAGES["/good"] = (200, FEED.format(title="Materials research call", link="http://x/1"))
         prof = profile(channel("bad", "/good", handler="rss", item_pattern="("), channel("good", "/good", handler="rss"))
@@ -1142,6 +1266,55 @@ class GrantsGov(Base):
         self.assertEqual([len(self.scan_with(moved, d)) for d in (down, lambda i: {}, down)], [1, 1, 0])
 
 
+class NextPages(Base):
+    def listing(self, *ids, after="", date=""):
+        return (200, date + "".join(f'<a href="/opp/{i}">Opportunity number {i} is here</a>' for i in ids)
+                + (f'<a href="{after}" title="Go to next page" rel="next">Next</a>' if after else ""))
+
+    def scan(self, respect=False, **kw):
+        prof = profile(channel("w", "/list", handler="web", link_pattern="/opp/", **kw), respect_robots=respect)
+        with mock.patch.object(scan.time, "sleep"):
+            _, self.summary, items = self.run_scan(prof, state=False)
+        self.reasons = " ".join(e["reason"] for e in self.summary["agent_checks"])
+        return [r["id"].rsplit("/", 1)[-1] for r in items]
+
+    def test_next_pages_are_read_up_to_the_limit(self):
+        PAGES["/list"] = self.listing(1, 2, after="?status%5Bopen%5D=open&amp;page=1")
+        PAGES["/list?status%5Bopen%5D=open&page=1"] = self.listing(2, 3, after="?page=2")
+        PAGES["/list?page=2"] = self.listing(4)
+        for n, ids, incomplete in ((2, "1234", False), (4, "1234", False), (1, "123", True), (0, "12", False)):
+            self.assertEqual("".join(self.scan(max_next_pages=n)), ids)
+            self.assertEqual("max_next_pages = 1 allows" in self.reasons, incomplete)
+            self.assertEqual("not read (max_next_pages)" in str(self.summary["log"]), n == 0)
+
+    def test_a_next_page_that_fails_leaves_the_channel_partly_read(self):
+        PAGES["/list"], PAGES["/list?page=1"] = self.listing(1, after="?page=1"), (404, "gone")
+        self.assertEqual(self.scan(max_next_pages=4), ["1"])
+        self.assertEqual((self.summary["partly_failed_channels"], self.summary["failed_channels"]), (["w"], []))
+
+    def test_a_next_page_with_nothing_new_or_elsewhere_is_reported(self):
+        for after, second, reason in (("?page=1", self.listing(1, after="?page=2"), "no matching link"), ("?page=1", (200, "Busy"), "no matching link"),
+                                      ("http://other.example/", None, "another site"), ("/list", None, "leads back")):
+            PAGES["/list"], PAGES["/list?page=1"] = self.listing(1, after=after), second
+            self.assertEqual(self.scan(max_next_pages=4), ["1"])
+            self.assertIn(reason, self.reasons)
+
+    def test_robots_txt_applies_to_next_pages_when_honored(self):
+        PAGES["/list"], PAGES["/private/2"] = self.listing(1, after="/private/2"), self.listing(2)
+        with mock.patch.object(scan, "_robots_ok", lambda url, *a, **kw: "private" not in url):
+            self.assertEqual([self.scan(respect=r, max_next_pages=4) for r in (True, False)], [["1"], ["1", "2"]])
+
+    def test_max_links_leaves_the_list_incomplete(self):
+        PAGES["/list"] = self.listing(1, 2, 3)
+        self.assertEqual(self.scan(max_links=2), ["1", "2"])
+        self.assertIn("max_links = 2 was reached", self.reasons)
+
+    def test_a_dated_list_ends_at_the_window(self):
+        PAGES["/list"] = self.listing(1, after="?page=1", date="<p>January 9, 2027</p>")
+        PAGES["/list?page=1"] = (200, self.listing(2, date="<p>January 8, 2027</p>")[1] + self.listing(3, after="?page=2", date="<p>October 1, 2026</p>")[1])
+        self.assertEqual((self.scan(max_next_pages=4), self.summary["agent_checks"]), (["1", "2"], []))
+
+
 class ShownAgain(Base):
     ITEM = "<rss><channel><item><title>Materials call</title><link>http://x/1</link><description>{}</description><pubDate>{}</pubDate></item></channel></rss>"
 
@@ -1186,6 +1359,13 @@ class ShownAgain(Base):
         PAGES["/a"] = (200, PAGES["/a"][1] + pdf.format(3, 3, "March 5, 2027"))
         self.assertEqual([r["new_dates"] for r in self.run_scan(profile(*chans))[2]], [["2027-03-05"]])
 
+    def test_a_dated_list_entry_with_a_new_deadline_comes_back(self):
+        entry = '<p>{}</p><a href="/opp/1">Opportunity number 1 is here</a> <p>Deadline: {}</p><p>January 1, 2026</p><a href="/opp/9">Opportunity number 9 is here</a>'
+        prof = profile(channel("w", "/list", handler="web", link_pattern="/opp/"))
+        for date, due, n in (("January 9, 2027", "February 1, 2027", 1), ("December 1, 2026", "February 1, 2027", 0), ("December 1, 2026", "March 1, 2027", 1)):
+            PAGES["/list"] = (200, entry.format(date, due))
+            self.assertEqual([r["title"] for r in self.run_scan(prof)[2]], ["Opportunity number 1 is here"] * n)
+
     def weeks(self, prof, n=4, change=lambda week: None):
         """The titles that come back in the n weeks after the first scan."""
         out = []
@@ -1216,12 +1396,77 @@ class ShownAgain(Base):
             PAGES["/list"] = (200, '<a href="/opp/1">Opportunity number 1 is here</a> <p>Deadline. ' + late.format("" if week else "January 11, 2027 for the pilot, ") + "</p>")
         self.assertEqual(self.weeks(prof, change=edit), [])
 
+    def test_a_row_that_is_not_a_match_keeps_its_date(self):
+        row = '<tr><td><a href="{}">{} number one of this list</a></td><td>{}</td></tr>'
+        prof = profile(channel("w", "/list", handler="web", link_pattern="/opp/"))
+
+        def edit(week):
+            PAGES["/list"] = (200, "<table>" + row.format("/opp/1", "Opportunity", '<a href="/contact">Contact</a> Deadline: March 1, 2027')
+                              + row.format("/bids/1", "Bid", "Deadline: March 9, 2027") * bool(week) + "</table>")
+        self.assertEqual(self.weeks(prof, n=1, change=edit), [])
+        self.assertEqual(self.state()["deadlines"][f"w web:{BASE}/opp/1"], ["2027-03-01"])
+
+    def test_a_date_after_today_is_not_a_posting_date(self):
+        PAGES["/list"] = (200, '<b>Deadline</b><p>September 17, 2027</p><a href="/opp/1">Opportunity number 1 is here</a>')
+        self.assertEqual(self.weeks(profile(channel("w", "/list", handler="web", link_pattern="/opp/"))), [])
+
+    def test_a_deadline_in_the_link_text(self):
+        prof = profile(channel("w", "/list", handler="web", link_pattern="/opp/"))
+
+        def edit(week):
+            PAGES["/list"] = (200, f'<a href="/opp/1">Opportunity one, proposals due {"April 30" if week else "March 15"}, 2027</a>')
+        self.assertEqual([x[::2] for x in self.weeks(prof, change=edit)], [(1, ["2027-04-30"])])
+
+    def test_a_deadline_column_without_a_deadline_word(self):
+        prof = profile(channel("w", "/list", handler="web", link_pattern="/opp/", use_section_dates=False))
+
+        def edit(week):
+            PAGES["/list"] = (200, f'<table><tr><td><a href="/opp/1">Opportunity number 1 is here</a></td><td>{"April 30" if week else "March 15"}, 2027</td></tr></table>')
+        self.assertEqual([x[::2] for x in self.weeks(prof, change=edit)], [(1, ["2027-04-30"])])
+        self.assertEqual(self.run_scan(prof, state=False)[2][0]["close"], "2027-04-30")
+
+    def test_a_table_with_its_date_column_first(self):
+        row = '<tr><td>Due {}</td><td><a href="/opp/{}">Opportunity number {} is here</a></td></tr>'
+        PAGES["/list"] = (200, "<table>" + row.format("February 1, 2027", 1, 1) + "<tr><td>Deadline: March 3, 2027</td></tr>" + row.format("March 9, 2027", 2, 2) + "</table><p>Office closed until May 5, 2027</p>")
+        _, _, items = self.run_scan(profile(channel("w", "/list", handler="web", link_pattern="/opp/")), state=False)
+        self.assertEqual([r["due"] for r in items], [["2027-02-01", "2027-03-03"], ["2027-03-09"]])
+        layout = "<table><tr><td>" + "Deadline of another program: May 1, 2027. " * 6 + '<a href="/opp/1">Opportunity number 1 is here</a></td></tr></table>'
+        PAGES["/list"] = (200, layout)
+        self.assertEqual(self.run_scan(profile(channel("w", "/list", handler="web", link_pattern="/opp/")), state=False)[2][0]["due"], [])
+
+    def test_a_past_deadline_in_a_row_does_not_date_the_next_one(self):
+        row = '<tr><td><a href="/opp/{}">Opportunity number {} is here</a></td><td>{}</td></tr>'
+        PAGES["/list"] = (200, "<table>" + row.format(1, 1, "December 1, 2026") + row.format(2, 2, "March 9, 2027") + "</table>")
+        self.assertEqual(len(self.run_scan(profile(channel("w", "/list", handler="web", link_pattern="/opp/")), state=False)[2]), 2)
+
+    def test_a_dated_list_after_or_inside_a_table_keeps_its_dates(self):
+        entries = '<p>January 9, 2027</p><a href="/opp/1">Opportunity number 1 is here</a><p>October 1, 2026</p><a href="/opp/2">Opportunity number 2 is here</a>'
+        for text in ('<table><tr><td><a href="/x">Menu</a></td></tr></table>' + entries, f"<table><tr><td>{entries}</td></tr></table>"):
+            PAGES["/list"] = (200, text)
+            self.assertEqual(len(self.run_scan(profile(channel("w", "/list", handler="web", link_pattern="/opp/")), state=False)[2]), 1)
+
+    def test_outlook_safelinks_are_unwrapped(self):
+        PAGES["/list"] = (200, '<a href="https://nam10.safelinks.protection.outlook.com/?url=https%3A%2F%2Fgrants.gov%2Fsearch-results-detail%2F364304&amp;data=05">Space biology studies</a>')
+        _, _, items = self.run_scan(profile(channel("w", "/list", handler="web", link_pattern=r"grants\.gov/search-results-detail")), state=False)
+        self.assertEqual([r["url"] for r in items], ["https://grants.gov/search-results-detail/364304"])
+
     def test_a_cut_answer_is_handed_over(self):
         ch = channel("sam", "", handler="sam")
         with mock.patch.object(scan, "_json", lambda *a, **k: {"totalRecords": 1500, "opportunitiesData": [dict(title="Office call", noticeId="n1")]}), \
                 mock.patch.object(scan.time, "sleep"), mock.patch.object(scan, "get_secret", lambda n: "k3y"):
             _, summary, _ = self.run_scan(profile(ch))
         self.assertIn("1500 notices, only 1000 read", summary["agent_checks"][0]["reason"])
+
+    def test_a_record_merged_into_another_is_followed_too(self):
+        entry = '<p>January 3, 2027</p><a href="/opp/1">The same long title of a materials call</a> <p>Deadline: {}</p><p>January 1, 2026</p><a href="/opp/9">Opportunity number 9 is here</a>'
+        PAGES["/feed"] = (200, FEED.format(title="The same long title of a materials call", link="http://x/1"))
+
+        def edit(week):
+            PAGES["/list"] = (200, entry.format("March 15, 2027" if week < 3 else "April 30, 2027"))
+            if week == 4:  # the entry is posted again, now without its partner
+                PAGES["/list"] = (200, PAGES["/list"][1].replace("January 3", "February 6"))
+        self.assertEqual([x[::2] for x in self.weeks(profile(channel("f", "/feed", handler="rss"), channel("w", "/list", handler="web", link_pattern="/opp/")),
+                                                     change=edit)], [(3, ["2027-04-30"])])
 
     def test_a_record_that_was_merged_is_marked_when_it_comes_alone(self):
         PAGES["/feed"] = (200, FEED.format(title="The same long title of a materials call", link="http://x/1"))
@@ -1259,6 +1504,19 @@ class ShownAgain(Base):
 
 
 class Deadlines(Base):
+    def test_merged_records_keep_their_deadlines_and_titles(self):
+        PAGES["/list"] = (200, '<a href="/a.pdf">DE-FOA-0009999 Part 1 of the announcement</a> <p>Posted today</p>'
+                               '<a href="/b.pdf">DE-FOA-0009999 Part 2 of the announcement</a> <p>A preapplication is required and '
+                               'must be submitted by 5 pm on January 28, 2027.</p>')
+        PAGES["/feed"] = (200, FEED.format(title="DE-FOA-0009999: Materials call", link="http://x/1")
+                          .replace("</link>", "</link><description>Deadline: March 2, 2027</description>"))
+        _, _, items = self.run_scan(profile(channel("w", "/list", handler="web", link_pattern="pdf", min_bucket="possible"),
+                                            channel("f", "/feed", handler="rss")))
+        self.assertEqual([(r["channel"], [m["channel"] for m in r["merged"]]) for r in items], [("f", ["w", "w"])])
+        self.assertIn("Close/deadlines: Deadline: March 2, 2027", self.md)
+        self.assertIn("- Also: DE-FOA-0009999 Part 1 of the announcement (w)", self.md)
+        self.assertRegex(self.md, r"- Also: DE-FOA-0009999 Part 2 of the announcement \(w\), close/deadlines: .*January 28, 2027")
+
     def test_a_merged_copy_that_adds_nothing_is_not_listed(self):
         rec = {"title": "Materials Call", "close": "03/02/2027", "url": "u", "channel": "a"}
         rec["merged"] = [{"channel": "b", "title": "Materials call.", "close": "Deadline: March 2, 2027", "url": "v"}]
@@ -1281,6 +1539,27 @@ class Deadlines(Base):
                 ("Deadline: March 1, 2026. " + "x " * 60, "Deadline: March 1, 2026")):
             self.assertIn(expected, scan._close_text(text))
             self.assertEqual(bool(expected), bool(scan._close_text(text)), text)
+
+    def test_text_of_an_old_entry_or_a_heading_stays_off_the_item_before(self):
+        fresh = '<p>January 9, 2027</p><a href="/opp/1">A fresh opportunity here</a> <p>Open to all.</p>'
+        for rest in ('<p>November 2, 2026</p><a href="/opp/2">An older opportunity here</a> <a href="/more">Apply</a> <p>Deadline: March 9, 2027</p>',
+                     '<h2>Department of Education</h2><a href="/x">Contact</a> <p>Deadline: March 9, 2027</p>'):
+            PAGES["/list"] = (200, fresh + rest)
+            _, _, items = self.run_scan(profile(channel("w", "/list", handler="web", link_pattern="/opp/")), state=False)
+            self.assertNotIn("March 9", json.dumps(items))
+            self.assertEqual(items[0]["title"], "A fresh opportunity here")
+
+    def test_a_deadline_heading_belongs_to_the_entry_before_it(self):
+        PAGES["/list"] = (200, '<h3><a href="/opp/1">A fresh opportunity here</a></h3><h4>Deadline</h4><p>March 3, 2027</p>'
+                               '<h3>Contact us</h3><p>Office moves on April 4, 2027</p>')
+        _, _, items = self.run_scan(profile(channel("w", "/list", handler="web", link_pattern="/opp/")), state=False)
+        self.assertEqual([(r["text"], r["close"]) for r in items], [("Deadline March 3, 2027", "Deadline March 3, 2027")])
+
+    def test_short_link_texts_are_counted(self):
+        PAGES["/list"] = (200, '<a href="/opp/1">Q4Bio 2.0</a> <a href="/opp/2">Opportunity number two is here</a>')
+        for kw, titles in (({}, 1), ({"min_link_text": 4}, 2)):
+            _, summary, items = self.run_scan(profile(channel("w", "/list", handler="web", link_pattern="/opp/", **kw)), state=False)
+            self.assertEqual((len(items), any("min_link_text" in m for m in summary["log"])), (titles, titles == 1))
 
     def test_links_that_share_a_label_stay_apart(self):
         link = '<a href="/opp/{}">View the full funding announcement</a>'
@@ -1348,6 +1627,17 @@ class Deadlines(Base):
         PAGES["/e"] = (200, f"<script>const rows = {json.dumps(rows)};</script>")
         ch = channel("e", "/e", handler="browser", embedded_json="rows", fields={"number": "n", "title": "t"}, skip_if_true=["gone"])
         self.assertEqual([r["title"] for r in self.run_scan(profile(ch))[2]], ["Kept one"])
+
+
+class QuietOrBroken(Base):
+    def test_a_dated_listing_with_only_new_links_is_handed_over(self):
+        link = '<h3>January {d}, 2027</h3><a href="/opp/{d}">Opportunity number {d} is here</a>'
+        prof = profile(channel("w", "/list", handler="web", link_pattern="/opp/"))
+        undated = '<a href="/opp/0">Opportunity without any date</a>'
+        for text, expected in ((link.format(d=9) + link.format(d=8), 1), (link.format(d=9) + link.format(d=1), 0),
+                               (undated + link.format(d=9), 0), (undated, 0)):
+            PAGES["/list"] = (200, text)
+            self.assertEqual(len(self.run_scan(prof, state=False)[1]["agent_checks"]), expected)
 
 
 class PlanAndCheck(Base):

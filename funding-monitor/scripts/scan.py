@@ -788,37 +788,140 @@ def h_rss(ch: dict, prof: dict, ctx: dict) -> list[dict]:
 _DATE_RX = re.compile(r"^\s*(?:Week of\s+|Posted:?\s+|Updated:?\s+)?((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2},? \d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})\s*$")
 
 
+_BOXES = {"div", "li", "article", "section", "ul", "ol", "table"}
+
+
 class _Links(HTMLParser):
     """Collect (href, anchor text, nearest preceding standalone date) for every link."""
 
-    def __init__(self):
+    def __init__(self, posting_dates: bool = True):
         super().__init__()
+        self.posting_dates = posting_dates  # whether the page's standalone dates say when calls were posted
         self.links: list[tuple[str, str, str]] = []
-        self.after: list[str] = []   # text between this link and the next one
+        self.after: list[str] = []   # text between this link and the next one or the next heading
+        self.section: list[int] = []  # the number of headings before each link
+        self.row: list[int] = []  # the number of table rows before each link
+        self.opens: list[bool] = []  # whether the link opens a list that has a line of its own above it, such as a sponsor
+        self._rows = 0
+        self._cells = self._link_cell = 0
+        self._in_row = False
+        self._row_text = ""  # text of a row before its first link: that link's, or the last link's if the row has none
+        self._lists: list[int] = []  # the number of links before each open list
+        self._ahead = False  # whether text goes to the next link: after a list of links, up to the next link
+        self._ahead_text = ""
+        self._block = None  # where the text of the open block starts in after[-1], once one opened after the link
+        self.lines: list[tuple | None] = []  # for each link, the line of a posting date between it and the link before (see _date_lines)
+        self._line = None
+        self._boxes: list[str] = []  # the open elements that can hold an entry
+        # The fewest boxes that were open since the last link, the last date line, and the first text ahead. So the
+        # text between two links is known to be in the box of the one before or of the next.
+        self._least = {"link": 0, "line": 0, "ahead": 0}
+        self._ahead_box = 0
+        self._headings = 0
+        self._new_heading = False
+        self._level = 0  # the level of the open heading, such as 3 for <h3>
+        self._title_level = 9  # the level of the heading that holds the last link
         self._href = None
         self._txt: list[str] = []
         self.current_date = ""
+        self.next = ""  # the address of the listing's next page (rel="next")
 
     def handle_starttag(self, tag, attrs):
+        if tag in ("a", "link") and "next" in (dict(attrs).get("rel") or "").lower().split():
+            self.next = self.next or dict(attrs).get("href") or ""
         if tag == "a":
             self._href = dict(attrs).get("href")
             self._txt = []
+        elif tag == "tr":
+            self._end_row()
+            self._rows += 1
+            self._in_row = True
+        elif tag in ("td", "th"):
+            self._cells += 1
+        elif re.fullmatch(r"h[1-6]", tag):
+            self._new_heading, self._level = True, int(tag[1])
+        elif tag in ("ul", "ol"):
+            self._lists.append(len(self.links))
+        if tag == "li" and self._boxes[-1:] == ["li"]:  # an item without an end tag
+            self._close("li")
+        if tag in _BOXES:
+            self._boxes.append(tag)
+        if tag in ("p", "div", "li", "section") and self.after:
+            self._block = len(self.after[-1])
+
+    def _close(self, tag):
+        if tag in self._boxes:
+            del self._boxes[len(self._boxes) - 1 - self._boxes[::-1].index(tag):]
+            self._least = {k: min(n, len(self._boxes)) for k, n in self._least.items()}
+            if self._ahead_text.strip() and self._ahead_box > self._least["ahead"]:  # it was in the box of the link before
+                self.after[-1] += self._ahead_text
+                self._ahead_text = ""
+
+    def _end_row(self):
+        if self.after and self.section[-1] == self._headings and len(self.after[-1]) < 600:
+            self.after[-1] += self._row_text
+        self._row_text, self._in_row = "", False
 
     def handle_data(self, data):
+        if self._new_heading and data.strip():
+            self._new_heading = False
+            # A heading below the title's level, or one such as "Deadline", is part of the entry of the link before it.
+            if self._href is not None or not (self._level > self._title_level or _DUE_WORDS.search(data)):
+                self._headings += 1
         if self._href is not None:
             self._txt.append(data)
             return
-        if self.after and len(self.after[-1]) < 600:
+        data = " ".join(data.split())  # indentation must not count against the length limits
+        if not data:
+            return
+        same_row = self.after and self.row[-1] == self._rows
+        if self._ahead and _DUE_WORDS.search(data):  # a deadline belongs to the link before it
+            self.after[-1] += self._ahead_text
+            self._ahead, self._ahead_text = False, ""
+        if self._ahead and not self._in_row:
+            if not self._ahead_text:
+                self._ahead_box, self._least["ahead"] = self._least["link"], len(self._boxes)
+            if len(self._ahead_text) < 600:
+                self._ahead_text += " " + data
+        elif self._in_row and not same_row:
+            if len(self._row_text) < 600:
+                self._row_text += " " + data
+        elif same_row and self.section[-1] == self._headings and len(self.after[-1]) < 600:
             self.after[-1] += " " + data
         m = _DATE_RX.match(data)
-        if m:
+        if m and not (same_row and self._cells > self._link_cell):  # not a column of the link's table row
             self.current_date = m.group(1).replace(".", "")
+            d = _parse_date(self.current_date)
+            if self.posting_dates and self.after and not self._ahead and not self._in_row and d and d <= _today():
+                # The line of a posting date ("Sponsor (posted December 14, 2026)") may open the next entry.
+                if self._block is not None and not _DUE_WORDS.search(self.after[-1][self._block:]):
+                    self._line = (self._block, len(self.after[-1]), self._least["link"])
+                    self._least["line"] = len(self._boxes)
 
     def handle_endtag(self, tag):
+        if tag in _BOXES:
+            self._close(tag)
+        elif re.fullmatch(r"h[1-6]", tag):
+            self._level = 0
+        if tag == "table":
+            self._end_row()
+            self._rows += 1
+        if tag in ("ul", "ol") and self._lists:
+            self._ahead = self._lists.pop() < len(self.links) or self._ahead
         if tag == "a" and self._href:
+            before = self._ahead_text + self._row_text
+            if len(before) >= 200:  # in a table that lays out the page, or a paragraph of its own
+                before = ""
+            self._row_text, self._link_cell = "", self._cells
+            self.opens.append(bool(self._ahead_text.strip() or self._line) and self._lists[-1:] == [len(self.links)])
+            self.lines.append(self._line and (*self._line, self._least["line"] - self._line[2]))
+            self._line, self._least["link"] = None, len(self._boxes)
+            self._ahead, self._ahead_text, self._block = False, "", None
             self.links.append((self._href, " ".join("".join(self._txt).split()), self.current_date))
-            self.after.append("")
-            self._href = None
+            self.after.append(before)
+            self.section.append(self._headings)
+            self.row.append(self._rows)
+            self._href, self._title_level = None, self._level or 9
 
 
 def _allowed(url: str, ch: dict, prof: dict, ctx: dict) -> bool:
@@ -906,60 +1009,160 @@ def _close_text(s: str, found: str = "") -> str:
 
 
 def h_web(ch: dict, prof: dict, ctx: dict) -> list[dict]:
+    """Read the links of a listing page. With max_next_pages, also read up to that many further pages, found
+    through each page's rel="next" link."""
     url = ch["url"]
+    if not url:
+        ctx["log"].append(f"{ch['id']}: fetch failed: the channel has no url")
+        return []
     if not _allowed(url, ch, prof, ctx):
         return []
-    try:
-        raw = _request(url, headers=_channel_headers(ch))
-    except Exception as e:  # noqa: BLE001
-        ctx["log"].append(f"{ch['id']}: fetch failed: {e}")
-        return []
-    page = raw.decode("utf-8", "replace")
-    p = _Links()
-    p.feed(page)
     pat = re.compile(ch.get("link_pattern", "."), re.I)
     min_len = int(ch.get("min_link_text", 12))
-    seen, out = set(), []
+    limit = int(ch.get("max_next_pages", 0))
     cutoff = _today() - dt.timedelta(days=ctx["since_days"])
-    dated = undated_old = matched = 0
-    for (href, text, sect_date), trail in zip(p.links, p.after):
-        full = urllib.parse.urljoin(url, href)
-        trail = " ".join(trail.split())[:500]
+    out: list[dict] = []
+    seen: set[str] = set()
+    counts = dict.fromkeys(("dated", "older", "matched", "short", "new"), 0)
+    pages: list[str] = []
+    why = ""  # what is known to be missing
+    while url:
+        try:
+            page = _request(url, headers=_channel_headers(ch)).decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001
+            ctx["log"].append(f"{ch['id']}: fetch failed: {e}" + (f" (page {len(pages) + 1}, {url})" if pages else ""))
+            if not pages:
+                return []
+            _partly_failed(ctx, ch)
+            break
+        pages.append(url)
+        p = _Links(ch.get("use_section_dates", True))
+        p.feed(page)
+        matched = counts["matched"]
+        if _listing_links(p, url, ch, ctx, pat, min_len, cutoff, seen, counts, out):
+            why = f"max_links = {ch.get('max_links', 400)} was reached"
+            break
+        if len(pages) > 1 and counts["matched"] == matched:
+            why = f"page {len(pages)} ({url}) has no matching link that the pages before it do not have"
+            break
+        following = urllib.parse.urljoin(url, p.next) if p.next else ""
+        if not following or counts["older"]:  # a dated list is newest first, so older entries end it
+            break
+        if following in pages or urllib.parse.urlparse(following).netloc != urllib.parse.urlparse(url).netloc:
+            why = f"the next-page link of page {len(pages)} leads back or to another site"
+            break
+        if len(pages) > limit:
+            if limit:
+                why = f"it has more pages than the {limit + 1} that max_next_pages = {limit} allows"
+            else:
+                ctx["log"].append(f"{ch['id']}: the page links to a next page, which is not read (max_next_pages)")
+            break
+        if prof.get("fetching", {}).get("respect_robots") and not _allowed(following, ch, prof, ctx):
+            break
+        url = following
+        time.sleep(0.5)
+    for r in out:
+        r["close"] = _close_text(r["text"], r["close"]) or _close_text(r["title"])
+        r["due"], r["dates"] = _due_dates(f"{r['title']} {r['text']}")
+        if not ch.get("use_section_dates", True):  # the page's dates are deadlines, also without a deadline word near them
+            r["due"] = r["dates"]
+            r["close"] = r["close"] or ", ".join(r["dates"])
+    if why:
+        _hand_off(ctx, ch, f"the list is incomplete: {why}")
+    elif counts["dated"] and counts["dated"] == counts["matched"] and not counts["older"]:
+        _hand_off(ctx, ch, "every dated link on the page is inside the scan window, so older ones may be on its next page")
+    if counts["short"]:
+        ctx["log"].append(f"{ch['id']}: {counts['short']} matching links were skipped because their text is under {min_len} characters (min_link_text)")
+    if counts["older"]:
+        ctx["log"].append(f"{ch['id']}: {counts['older']} links under section dates older than the window were skipped")
+    if not counts["matched"] and not ch.get("may_be_empty"):
+        # Nothing matched at all, before any date filtering: the page may be built by JavaScript or
+        # its layout changed. A quiet week on a dated page (links matched, all older) is not this.
+        _hand_off(ctx, ch, "the page was fetched but no links matched; it may be built by JavaScript or its layout changed")
+    else:
+        ctx["log"].append(f"{ch['id']}: {counts['new']} matching links" + (f" on {len(pages)} pages" if len(pages) > 1 else ""))
+    return out
+
+
+def _full_url(base: str, href: str) -> str:
+    """The address a link leads to, or "" for a malformed one, such as http://[x/"""
+    try:
+        full = urllib.parse.urljoin(base, href)
+        wrapped = urllib.parse.urlparse(full)
+        if (wrapped.hostname or "").endswith(".safelinks.protection.outlook.com"):  # pasted from an Outlook mail
+            full = urllib.parse.parse_qs(wrapped.query).get("url", [full])[0]
+        return full
+    except ValueError:
+        return ""
+
+
+def _date_lines(p: _Links, above: bool) -> None:
+    """Give the line of a posting date ("Sponsor (posted December 14, 2026)") to the link after it when it stands
+    above the titles. It does when it shares a box, such as a <div>, with that link and not with the one before.
+    On a page without such boxes, above says so."""
+    for i in range(len(p.links) - 1, 0, -1):
+        if p.lines[i]:
+            start, end, _, nearer = p.lines[i]
+            line = p.after[i - 1][start:end]
+            if (nearer > 0 or nearer == 0 and above) and len(line) < 200:
+                p.after[i - 1] = p.after[i - 1][:start] + p.after[i - 1][end:]
+                p.after[i] = line + p.after[i]
+
+
+def _listing_links(p: _Links, url: str, ch: dict, ctx: dict, pat: re.Pattern, min_len: int, cutoff: dt.date,
+                   seen: set[str], counts: dict[str, int], out: list[dict]) -> bool:
+    """Add the matching links of one page to out. Returns whether max_links was reached."""
+    entries = [(line, _parse_date(d)) for (href, text, d), line in zip(p.links, p.lines[1:] + [p._line])
+               if len(text) >= min_len and (pat.search(_full_url(url, href)) or pat.search(text))]
+    # A date before the first title may head the page. If a line follows the last title just as it follows the first,
+    # the lines stand below the titles.
+    (first, d), (final, _) = (entries[0], entries[-1]) if entries else ((None, None), (None, None))
+    _date_lines(p, above=bool(d and d <= _today()) and not (first and final and first[2] == final[2]))
+    last = None  # (item, section and table row) that the text of non-matching links belongs to
+    for (href, text, sect_date), trail, opens, *place in zip(p.links, p.after, p.opens, p.section, p.row):
+        full = _full_url(url, href)
+        if not full:
+            continue
+        trail = " ".join(trail.split())[:700]
         if len(text) < min_len or not (pat.search(full) or pat.search(text)) or full in seen:
             # Text between this non-matching link and the next item belongs to the previous item
-            # (listing pages often print deadline, amount, and contact columns after the title).
-            if out and ch.get("capture_context", True) and len(out[-1]["text"]) < 900:
-                out[-1]["text"] = (out[-1]["text"] + " " + text + " " + trail).strip()[:900]
+            # (listing pages often print deadline, amount, and contact columns after the title),
+            # unless the link opens another list.
+            if opens:
+                last = None
+            if last and last[1] == place and ch.get("capture_context", True) and len(last[0]["text"]) < 1100:
+                last[0]["text"] = (last[0]["text"] + " " + text + " " + trail).strip()[:1100]
+            d = _parse_date(sect_date) if ch.get("use_section_dates", True) else None
+            counts["short"] += 0 < len(text) < min_len and bool(pat.search(full)) and full not in seen and not (d and d < cutoff)
             continue
-        matched += 1
+        counts["matched"] += 1
+        if not ch.get("use_section_dates", True):
+            sect_date = ""  # the page's dates are not posting dates
         d = _parse_date(sect_date) if sect_date else None
-        if d:
-            dated += 1
-            if ch.get("use_section_dates", True) and d < cutoff:
-                undated_old += 1
+        if d and d > _today():  # a deadline on a line of its own, not a posting date
+            d, sect_date = None, ""
+        counts["dated"] += bool(d)
+        old = bool(d) and d < cutoff
+        # A list can gain an entry under a date from before the last run. With state, one that was never read is
+        # still new for 7 more days.
+        late = bool(old and ctx.get("stateful") and d >= cutoff - dt.timedelta(days=7))
+        counts["older"] += old and not late
+        if old and f"web:{full}" not in ctx.get("seen", ()):
+            old = not late
+            if old:
+                last = None
                 continue
         seen.add(full)
         out.append(_rec(source=ch["id"], channel=ch["id"], uid=f"web:{full}", id=full, title=text,
                         agency=ch.get("agency", ""), agency_code=ch.get("agency_code", ""),
                         doc_type="page link", url=full, posted=sect_date, evidence="page",
                         text=trail if ch.get("capture_context", True) else "",
-                        close=_deadline_text(trail)))
-        if len(out) > 1:
-            out[-2]["close"] = out[-2]["close"] or _deadline_text(out[-2]["text"])
-        if len(out) >= int(ch.get("max_links", 400)):
-            ctx["log"].append(f"{ch['id']}: max_links {ch.get('max_links', 400)} reached")
-            break
-    if out:
-        out[-1]["close"] = out[-1]["close"] or _deadline_text(out[-1]["text"])
-    if undated_old:
-        ctx["log"].append(f"{ch['id']}: {undated_old} links under section dates older than the window were skipped")
-    if len(page) > 2000 and not matched and not ch.get("may_be_empty"):
-        # Nothing matched at all, before any date filtering: the page may be built by JavaScript or
-        # its layout changed. A quiet week on a dated page (links matched, all older) is not this.
-        _hand_off(ctx, ch, "the page was fetched but no links matched; it may be built by JavaScript or its layout changed")
-    else:
-        ctx["log"].append(f"{ch['id']}: {len(out)} matching links")
-    return out
+                        close=_deadline_text(trail) if ch.get("capture_context", True) else "", listed=d.isoformat() if d else "", **({"old": True} if old else {})))
+        last = (out[-1], place)
+        counts["new"] += not old
+        if counts["new"] >= int(ch.get("max_links", 400)):
+            return True
+    return False
 
 
 def _page_deadline(body: str, ch: dict) -> str:
