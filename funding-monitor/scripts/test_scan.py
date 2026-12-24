@@ -372,6 +372,21 @@ class Robustness(Base):
         with mock.patch.object(scan, "_json", lambda *a: {"data": data}), mock.patch.object(scan.time, "sleep"):
             return self.run_scan(profile(ch))
 
+    def test_forecast_that_opens_is_reported_again_once(self):
+        forecast = dict(id="1", oppStatus="forecasted", openDate="01/08/2027")
+        self.assertEqual(len(self.grants_gov(forecast)[2]), 1)
+        self.assertEqual(self.grants_gov(forecast)[2], [])
+        self.assertNotIn("modified", self.state())
+        scan._today, scan._now = lambda: dt.date(2027, 2, 10), lambda: dt.datetime(2027, 2, 10, 9)
+        opened = dict(id="1", oppStatus="posted", openDate="02/09/2027")
+        self.assertEqual(len(self.grants_gov(opened)[2]), 1)
+        self.assertIn("now open, shown before as a forecast", self.md)
+        self.assertEqual(self.grants_gov(opened)[2], [])
+
+    def test_open_call_seen_before_edit_dates_were_kept_is_not_repeated(self):
+        (self.dir / "state.json").write_text(json.dumps({"seen": {"gg:1": "2027-01-09T08:00:00"}, "last_run": {}}))
+        self.assertEqual(self.grants_gov(dict(id="1", oppStatus="posted", openDate="01/09/2027"))[2], [])
+
     def test_grants_gov_error_answer_is_a_failure_and_a_cut_list_is_handed_over(self):
         self.assertEqual(self.grants_gov(error="x")[1]["failed_channels"], ["gg"])
         self.assertIn("query 'q' has 1400 hits, only 1000 read", self.grants_gov(hitCount=1400, oppHits=[])[1]["agent_checks"][0]["reason"])
@@ -423,6 +438,19 @@ class Robustness(Base):
         for text, expected in (("Read the deadline policy in the Award guide. Deadline: March 5, 2027", "Deadline: March 5, 2027"),
                                ("Deadline: Rolling Award: $5", "Deadline: Rolling"), ("The deadline policy in the Award guide", "")):
             self.assertEqual(scan._deadline_text(text), expected)
+
+    def test_embedded_records_wait_for_their_public_date(self):
+        rows = [{"number": "A-1", "title": "Draft call", "pub": None}, {"number": "A-2", "title": "Public call", "pub": "2027-01-09T01:00:00"}]
+        ch = channel("e", "/e", handler="browser", embedded_json="rows", fields={"posted": "pub"}, skip_undated=True)
+        for draft, expected in ((None, ["A-2"]), ("2027-01-10T01:00:00", ["A-1"])):
+            rows[0]["pub"] = draft
+            PAGES["/e"] = (200, page("E", f"<script>var rows = {json.dumps(rows)};</script>"))
+            self.assertEqual([r["number"] for r in self.run_scan(profile(ch))[2]], expected)
+        (self.dir / "state.json").write_text(json.dumps({"seen": {"br:e:A-1": "2027-01-05T09:00:00"}, "last_run": {}}))
+        self.assertIn("A-1", [r["number"] for r in self.run_scan(profile(ch))[2]])  # its draft was reported on January 5
+        self.assertIn("now published, shown before as a draft", self.md)
+        ch["fields"] = {"posted": "renamed"}
+        self.assertIn("none of the 2 embedded records has a date in renamed", self.run_scan(profile(ch))[1]["agent_checks"][0]["reason"])
 
     def test_sam_errors(self):
         """A quota answer makes the channel partly failed and shows the server's words. HTTP 404 is
@@ -661,6 +689,23 @@ class GrantsGov(Base):
         self.md = (self.dir / "out" / self.summary["files"][0]).read_text(encoding="utf-8")
         return json.loads((self.dir / "out" / self.summary["files"][1]).read_text(encoding="utf-8"))
 
+    def test_details_go_to_new_calls_only(self):
+        detail = lambda i: {"synopsis": {"synopsisDesc": "Work on materials"}}  # noqa: E731
+        self.scan_with([self.hit(i) for i in range(5)], detail)
+        items = self.scan_with([self.hit(i) for i in range(6)], detail, limit=2)
+        self.assertEqual([(r["id"], r["text"], r["hits"]["a"]) for r in items], [("5", "Work on materials", ["materials"])])
+        self.assertEqual([c[1]["opportunityId"] for c in self.calls[2:]], [5])
+        self.assertEqual(self.calls[0][1]["dateRange"], "9")  # Grants.gov counts today as day 1
+
+    def test_a_long_details_outage_does_not_repeat_calls_forever(self):
+        def down(i):
+            raise OSError("502")
+        for count, handed in ((3, 0), (3, 0), (3, 1), (0, 0)):  # three calls: no answer at all
+            self.assertEqual(len(self.scan_with([self.hit(i) for i in range(3)], down)), count)
+            self.assertEqual((len(self.summary["agent_checks"]), bool(self.summary["partly_failed_channels"])), (handed, count and not handed))
+        self.scan_with([self.hit(9)], lambda i: {"synopsis": {"synopsisDesc": "Work on materials"}})
+        self.assertNotIn("details_down", self.state())
+
     def test_details_stop_when_the_service_is_down_and_the_calls_come_back(self):
         def down(i):
             raise OSError("502")
@@ -682,8 +727,142 @@ class GrantsGov(Base):
         self.scan_with([self.hit(i) for i in range(50, 60)], detail, limit=4)
         self.assertIn("grants.gov: fetched details for 3 opportunities, 6 more are scored by title only (--detail-limit)", self.summary["log"])
 
+    def test_forecast_shows_its_estimated_dates(self):
+        items = self.scan_with([self.hit(1, oppStatus="forecasted"), self.hit(2, closeDate="03/01/2027")], lambda i: {"forecast": {
+            "forecastDesc": "materials", "estSynopsisPostingDate": "Feb 01, 2027 12:00:00 AM EST",
+            "estApplicationResponseDate": "Apr 01, 2027 12:00:00 AM EDT"}})
+        self.assertEqual(items[1]["close"], "03/01/2027")
+        self.assertEqual(items[0]["close"], "forecast: opens about Feb 01, 2027, applications due about Apr 01, 2027")
+
+    def test_a_new_deadline_brings_an_old_call_back(self):
+        detail = lambda i: {"synopsis": {"synopsisDesc": "Work on materials"}}  # noqa: E731
+        old = dict(openDate="09/01/2026")
+        scan._today, scan._now = lambda: dt.date(2026, 9, 5), lambda: dt.datetime(2026, 9, 5, 9)
+        self.scan_with([self.hit(1, closeDate="02/01/2027", **old), self.hit(2, closeDate="02/01/2027", **old)], detail)
+        scan._today, scan._now = lambda: TODAY, lambda: dt.datetime(2027, 1, 10, 9)
+        for closes, shown in ((("02/01/2027",) * 2, []), (("03/01/2027", "02/01/2027"), ["1"]), (("03/01/2027", "02/01/2027"), [])):
+            items = self.scan_with([self.hit(i, closeDate=c, **old) for i, c in zip((1, 2), closes)] + [self.hit(3, **old)], detail)
+            self.assertEqual([r["id"] for r in items], shown)
+            self.assertEqual("shown before, new deadline: 2027-03-01" in self.md, bool(shown))
+        self.assertEqual([c[1]["rows"] for c in self.calls], [1000, 5000])
+
+    def test_a_call_shown_from_another_source_is_followed_on_grants_gov(self):
+        old = dict(openDate="09/01/2026")
+        (self.dir / "state.json").write_text(json.dumps({"seen": {"rss:https://www.nsf.gov/x/nsf26-518": "2026-12-09T00:00:00",
+                                                                  "web:https://x/DE-FOA-0003666-Part-1.pdf": "2026-12-09T00:00:00",
+                                                                  "web:https://grants.gov/search-results-detail/50": "2026-12-09T00:00:00"}, "last_run": {}}))
+        for closes, ids in (("02/01/2027", []), ("03/01/2027", ["1", "2", "50"]), ("03/01/2027", [])):
+            hits = [self.hit(i, number=n, closeDate=closes, **old)
+                    for i, n in ((1, "26-518"), (2, "DE-FOA-0003666"), (3, "26-519"), (4, "TBD"), (5, "X-5"), (50, "X-50"))]
+            self.assertEqual(sorted(r["id"] for r in self.scan_with(hits, lambda i: {})), ids)
+            self.assertEqual("shown before, new deadline" in self.md, bool(ids))
+
+    def test_the_start_of_a_longer_number_is_another_call(self):
+        (self.dir / "state.json").write_text(json.dumps({"seen": {f"web:https://x/{n}": "2026-12-09T00:00:00" for n in (
+            "HHS-2027-ACF-10", "HHS-2027-EDA-2-2027-notice.pdf", "PA-25-301.html")}, "last_run": {}}))
+        for closes, ids in (("02/01/2027", []), ("03/01/2027", ["10", "2", "3"])):
+            hits = [self.hit(i, number=n, closeDate=closes, openDate="09/01/2026")
+                    for i, n in ((1, "HHS-2027-ACF-1"), (10, "HHS-2027-ACF-10"), (2, "HHS-2027-EDA-2"), (3, "PA-25-301"))]
+            self.assertEqual([r["id"] for r in self.scan_with(hits, lambda i: {})], ids)
+
+    def test_a_forecast_that_opened_says_so_in_the_json_file(self):
+        self.scan_with([self.hit(1, oppStatus="forecasted")], lambda i: {})
+        scan._today, scan._now = lambda: TODAY + dt.timedelta(7), lambda: dt.datetime(2027, 1, 17, 9)
+        items = self.scan_with([self.hit(1, openDate="01/12/2027")], lambda i: {})
+        self.assertEqual([r["change"] for r in items], ["now open, shown before as a forecast"])
+        scan._today, scan._now = lambda: TODAY + dt.timedelta(14), lambda: dt.datetime(2027, 1, 24, 9)
+        items = self.scan_with([self.hit(1, openDate="01/19/2027")], lambda i: {})
+        self.assertEqual([r["change"] for r in items], ["shown before, new posting date"])
+
+    def test_an_older_forecast_that_opens_comes_back(self):
+        forecast = self.hit(1, oppStatus="forecasted")
+        self.scan_with([forecast], lambda i: {})
+        scan._today, scan._now = lambda: TODAY + dt.timedelta(40), lambda: dt.datetime(2027, 2, 19, 9)
+        self.assertEqual(self.scan_with([forecast], lambda i: {}), [])
+        items = self.scan_with([self.hit(1, openDate="01/12/2027")], lambda i: {})
+        self.assertEqual([r.get("edited") for r in items], [True])
+
+    def test_a_new_deadline_waits_for_the_details(self):
+        def down(i):
+            raise OSError("502")
+        self.scan_with([self.hit(1, closeDate="02/01/2027")], lambda i: {})
+        moved = [self.hit(1, closeDate="03/01/2027", openDate="09/01/2026")]
+        self.assertEqual([len(self.scan_with(moved, d)) for d in (down, lambda i: {}, down)], [1, 1, 0])
+
+
 class ShownAgain(Base):
     ITEM = "<rss><channel><item><title>Materials call</title><link>http://x/1</link><description>{}</description><pubDate>{}</pubDate></item></channel></rss>"
+
+    def feed(self, text, date="Fri, 08 Jan 2027 10:00:00 GMT"):
+        PAGES["/feed"] = (200, self.ITEM.format(text, date))
+        return self.run_scan(profile(channel("f", "/feed", handler="rss")))[2]
+
+    def test_a_new_deadline_brings_an_item_back_once(self):
+        for text, new in (("Deadline: February 1, 2027", None), ("Deadline: February 1, 2027. Updated", []), ("Deadline: March 1, 2027", ["2027-03-01"]),
+                          ("Deadline: March 1, 2027", []), ("No date", []), ("Deadline: March 1, 2027", []), ("Deadline: January 5, 2027", []),
+                          ("Deadline: February 1, 2027", ["2027-02-01"])):
+            items = self.feed(text)
+            self.assertEqual([r.get("new_dates") for r in items], [new] if new != [] else [], text)
+        self.assertIn("shown before, new deadline: 2027-02-01", self.md)
+
+    def test_the_json_file_says_why_an_item_is_back(self):
+        got = [self.feed(f"Deadline: {d}, 2027") for d in ("February 1", "March 1")]
+        self.assertEqual([[r.get("change") for r in items] for items in got], [[None], ["shown before, new deadline: 2027-03-01"]])
+
+    def test_a_year_the_system_cannot_convert_is_no_date(self):
+        """Windows raises OSError where Linux converts the year."""
+        moment = mock.Mock(**{"astimezone.side_effect": OSError(22, "Invalid argument")})
+        with mock.patch.object(scan, "dt", mock.Mock(**{"datetime.fromisoformat.return_value": moment})):
+            self.assertIsNone(scan._local_time("0001-01-01T00:00:00Z"))
+
+    def test_items_from_an_older_state_file_set_their_deadlines_first(self):
+        self.feed("Deadline: February 1, 2027")
+        st = self.state()
+        del st["deadlines"]
+        (self.dir / "state.json").write_text(json.dumps(st))
+        self.assertEqual([len(self.feed(t)) for t in ("Deadline: March 1, 2027", "Deadline: April 1, 2027")], [0, 1])
+
+    def test_another_source_is_not_a_change_but_another_document_is(self):
+        pdf = '<a href="/{}.pdf">DE-FOA-0009999 part {} of the announcement</a> <p>Deadline: {}</p>'
+        chans = [channel("a", "/a", handler="web", link_pattern="pdf"), channel("b", "/b", handler="web", link_pattern="pdf")]
+        PAGES["/a"], PAGES["/b"] = (200, pdf.format(1, 1, "February 1, 2027")), (200, "")
+        self.assertEqual(len(self.run_scan(profile(*chans))[2]), 1)
+        PAGES["/b"] = (200, pdf.format(2, 2, "February 9, 2027"))
+        self.assertEqual(self.run_scan(profile(*chans))[2], [])
+        PAGES["/b"] = (200, pdf.format(2, 2, "February 22, 2027"))
+        self.assertEqual([r["new_dates"] for r in self.run_scan(profile(*chans))[2]], [["2027-02-22"]])
+        PAGES["/a"] = (200, PAGES["/a"][1] + pdf.format(3, 3, "March 5, 2027"))
+        self.assertEqual([r["new_dates"] for r in self.run_scan(profile(*chans))[2]], [["2027-03-05"]])
+
+    def weeks(self, prof, n=4, change=lambda week: None):
+        """The titles that come back in the n weeks after the first scan."""
+        out = []
+        for week in range(n + 1):
+            day = TODAY + dt.timedelta(7 * week)
+            scan._today, scan._now = lambda d=day: d, lambda d=day: dt.datetime(d.year, d.month, d.day, 9)
+            change(week)
+            items = self.run_scan(prof)[2]
+            out += [(week, r["title"], r.get("new_dates")) for r in items] if week else []
+        return out
+
+    def test_one_address_with_two_deadlines_does_not_repeat(self):
+        item = "<item><title>{} materials</title><link>http://x/1</link><description>{} Due: {}</description></item>"
+        PAGES["/feed"] = (200, "<rss><channel>" + item.format("Letters", "Letters", "February 20, 2027") + item.format("Proposals", "Proposals", "March 20, 2027") + "</channel></rss>")
+        PAGES["/list"] = (200, '<a href="/a/">The program of the foundation</a> <p>Deadline: March 1, 2027</p>')
+        PAGES["/a/"] = (200, page("A", FILLER + "<p>Deadline: April 1, 2027</p>"))
+
+        def edit(week):
+            PAGES["/sitemap.xml"] = (200, sitemap([("/a/", (TODAY + dt.timedelta(7 * week)).isoformat())]))
+        self.assertEqual(self.weeks(profile(channel("f", "/feed", handler="rss"), channel("w", "/list", handler="web", link_pattern="/a/"),
+                                            channel("s", "/sitemap.xml", handler="sitemap", page_delay=0)), change=edit), [])
+
+    def test_dates_that_were_on_the_page_are_not_new(self):
+        late = "Rounds: {}February 26, 2027 for the first half of the year, in which every kind of applicant may take part, and then May 3, 2027"
+        prof = profile(channel("w", "/list", handler="web", link_pattern="/opp/"))
+
+        def edit(week):
+            PAGES["/list"] = (200, '<a href="/opp/1">Opportunity number 1 is here</a> <p>Deadline. ' + late.format("" if week else "January 11, 2027 for the pilot, ") + "</p>")
+        self.assertEqual(self.weeks(prof, change=edit), [])
 
     def test_a_cut_answer_is_handed_over(self):
         ch = channel("sam", "", handler="sam")
@@ -691,6 +870,14 @@ class ShownAgain(Base):
                 mock.patch.object(scan.time, "sleep"), mock.patch.object(scan, "get_secret", lambda n: "k3y"):
             _, summary, _ = self.run_scan(profile(ch))
         self.assertIn("1500 notices, only 1000 read", summary["agent_checks"][0]["reason"])
+
+    def test_a_record_that_was_merged_is_marked_when_it_comes_alone(self):
+        PAGES["/feed"] = (200, FEED.format(title="The same long title of a materials call", link="http://x/1"))
+        PAGES["/list"] = (200, '<a href="/opp/1">The same long title of a materials call</a>')
+        chans = [channel("f", "/feed", handler="rss"), channel("w", "/list", handler="web", link_pattern="/opp/")]
+        self.assertEqual(len(self.run_scan(profile(*chans))[2]), 1)
+        self.assertEqual([r.get("was_merged") for r in self.run_scan(profile(chans[1]))[2]], [True])
+        self.assertIn("shown before as part of another item", self.md)
 
     def test_all_channels_and_a_wide_window(self):
         prof = profile(channel("f", "/feed", handler="rss", frequency="weekly"))
@@ -700,6 +887,11 @@ class ShownAgain(Base):
         self.assertEqual([len(self.run_scan(prof, days=60, all_channels=a)[2]) for a in (False, True)], [0, 1])
 
 class Deadlines(Base):
+    def test_a_merged_copy_that_adds_nothing_is_not_listed(self):
+        rec = {"title": "Materials Call", "close": "03/02/2027", "url": "u", "channel": "a"}
+        rec["merged"] = [{"channel": "b", "title": "Materials call.", "close": "Deadline: March 2, 2027", "url": "v"}]
+        self.assertEqual(scan._merged_notes(rec), [])
+
     def test_close_text(self):
         for text, expected in (
                 ("Purdue University 2027 award winners", ""),
@@ -724,6 +916,21 @@ class Deadlines(Base):
         for n, new in ((2, 2), (3, 1)):
             PAGES["/list"] = (200, "".join(link.format(i) for i in range(n)))
             self.assertEqual(len(self.run_scan(prof)[2]), new)
+
+    def test_merged_record_without_link_or_title(self):
+        item = "<item><title>{}</title><link>{}</link><description>NSF 26-518. Deadline: {}</description><pubDate>Fri, 08 Jan 2027 10:00:00 GMT</pubDate></item>"
+        PAGES["/feed"] = (200, "<rss><channel>" + item.format("First letter on materials", "http://x/1", "March 2, 2027")
+                          + item.format("", "http://x/2", "March 3, 2027") + item.format("Another letter", "", "March 4, 2027") + "</channel></rss>")
+        self.assertEqual(len(self.run_scan(profile(channel("f", "/feed", handler="rss")))[2]), 1)
+        for d in ("March 3, 2027", "March 4, 2027"):
+            self.assertIn(d, self.md)
+
+    def test_low_items_show_merged_deadlines_too(self):
+        PAGES["/feed"] = (200, "<rss><channel>" + "".join(
+            f"<item><title>Letter {i} NSF 26-518</title><link>http://x/{i}</link><description>Deadline: March {i}, 2027</description>"
+            "<pubDate>Fri, 08 Jan 2027 10:00:00 GMT</pubDate></item>" for i in (2, 3)) + "</channel></rss>")
+        self.run_scan(profile(channel("f", "/feed", handler="rss")))
+        self.assertRegex(self.md, r"\n- Letter 2 .* Also: Letter 3 .*March 3, 2027")
 
     def test_timestamps_count_as_dates(self):
         self.assertTrue(scan._ANY_DATE.search("2027-02-01T17:00:00-05:00"))
@@ -755,6 +962,13 @@ class Deadlines(Base):
         (self.dir / "state.json").write_text(json.dumps(st))
         self.assertEqual(self.run_scan(prof)[2], [])
         self.assertEqual(self.state()["pages"]["p"]["loose"], ["february 15"])
+
+    def test_embedded_rows_are_filtered(self):
+        rows = [{"n": "A-1", "t": "Archived one", "gone": True}, {"n": "A-2", "t": "Kept one", "gone": False}]
+        PAGES["/e"] = (200, f"<script>const rows = {json.dumps(rows)};</script>")
+        ch = channel("e", "/e", handler="browser", embedded_json="rows", fields={"number": "n", "title": "t"}, skip_if_true=["gone"])
+        self.assertEqual([r["title"] for r in self.run_scan(profile(ch))[2]], ["Kept one"])
+
 
 class PlanAndCheck(Base):
     def test_check_reports_text_not_state(self):

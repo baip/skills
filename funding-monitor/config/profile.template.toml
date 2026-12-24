@@ -446,8 +446,9 @@ means = "browser"
 handler = "browser"
 url = "https://exchange.energy.gov/Default.aspx"
 embedded_json = "dbFOAList"     # the page embeds its announcements as data, so no browser is needed
-fields = { number = "FoaNumber", title = "FoaTitle", posted = "CreatedDate", desc = "Description", agency = "OrganizationName", doc_type = "FOATypeName" }
+fields = { number = "FoaNumber", title = "FoaTitle", posted = "ApprovedForPublicDate", desc = "Description", agency = "OrganizationName", doc_type = "FOATypeName" }
 skip_if_true = ["Archived"]
+skip_undated = true              # no public date yet: a draft, reported once it is published
 link_template = "https://exchange.energy.gov/FoaDetails.aspx?FoaId={FoaId}"
 timeout_s = 180                  # the page is about 25 MB
 row_regex = '^\t?(?P<number>[A-Z]{2,4}-[A-Z0-9-]{4,})\t(?P<title>[^\t\n]+)\t(?P<agency>[A-Z][A-Z0-9&/ ]{1,15})[ \t]*$'   # browser fallback

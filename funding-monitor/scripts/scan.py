@@ -561,6 +561,29 @@ def h_grants_gov(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     cutoff = _today() - dt.timedelta(days=ctx["since_days"])
     out = [r for r in hits.values() if (_parse_date(r["posted"]) or _today()) >= cutoff]
     ctx["log"].append(f"{ch['id']}: {len(out)} opportunities from {len(queries)} queries")
+    if ctx.get("seen"):
+        # A deadline can move long after the posting date, so every open call is listed once, in one request.
+        # Followed are those shown before, also from another source whose address holds the number (nsf26-518)
+        # or leads to the call on Grants.gov.
+        addresses = "|".join(ctx["seen"]).lower()
+        shown = re.sub(r"[\s-]", "", addresses)
+        linked = set(re.findall(r"grants\.gov/\S*?(?:search-results-detail/|oppid=)(\d+)", " ".join(ctx["seen"]), re.I))
+
+        def followed(h: dict) -> bool:
+            num = re.sub(r"[\s-]", "", h.get("number") or "").lower()
+            if re.fullmatch(r"\d\d-\d{3,4}", h.get("number") or ""):  # NSF numbers carry no letters here
+                num = "nsf" + num
+            if f"gg:{h['id']}" in ctx["seen"] or str(h["id"]) in linked:
+                return True
+            # The address must hold the whole number: HHS-2027-ACF-1 is not the call of .../HHS-2027-ACF-10.
+            return len(num) >= 7 and num in shown and bool(re.search(r"[\s-]*".join(map(re.escape, num)) + r"(?!\d)", addresses))
+        payload = {"keyword": "", "oppStatuses": "forecasted|posted", "rows": 5000}
+        found = search(payload, "all open calls")
+        new = {r["id"] for r in out}
+        out += [dict(rec(h), old=True) for h in found if h["id"] not in new and followed(h)]
+    for r in out:
+        if r["status"] == "posted":  # so a forecast that opens later is news (see _is_news)
+            r["modified"] = r["posted"]
     return out
 
 
@@ -591,6 +614,9 @@ def enrich_grants_gov(items: list[dict], ctx: dict, limit: int) -> tuple[int, li
         r["award_ceiling"] = s.get("awardCeilingFormatted") or s.get("awardCeiling") or ""
         r["est_funding"] = s.get("estimatedFundingFormatted") or s.get("estimatedFunding") or ""
         r["response_desc"] = _clean(s.get("responseDateDesc"))[:300]
+        if s.get("estApplicationResponseDate") and not r["close"]:  # a forecast has estimates only
+            r["close"] = (f"forecast: opens about {(s.get('estSynopsisPostingDate') or 'not stated')[:12]}, "
+                          f"applications due about {s['estApplicationResponseDate'][:12]}")
         time.sleep(0.3)
     ctx["log"].append(f"grants.gov: fetched details for {n} opportunities"
                       + (f", {len(calls) - limit} more are scored by title only (--detail-limit)" if len(calls) > limit else ""))
@@ -1269,14 +1295,15 @@ def _embedded_records(ch: dict, ctx: dict) -> list[dict] | None:
     skip = [skip] if isinstance(skip, str) else skip
     today = _today()
     cutoff = today - dt.timedelta(days=ctx["since_days"])
-    out, seen, dropped = [], set(), 0
+    out, seen, dropped, undated = [], set(), 0, 0
     for r in rows:
         key = str(r.get(f["number"]) or r.get(f["title"]) or "")
         if not key or key in seen or any(r.get(k) is True for k in skip):
             continue
         seen.add(key)
         posted = _parse_date(str(r.get(f["posted"]) or ""))
-        if posted and posted < cutoff:
+        undated += not posted
+        if posted and posted < cutoff or not posted and ch.get("skip_undated"):
             dropped += 1
             continue
         due = str(r.get(f["due"]) or "")
@@ -1293,8 +1320,12 @@ def _embedded_records(ch: dict, ctx: dict) -> list[dict] | None:
                         doc_type=str(r.get(f["doc_type"]) or ch.get("doc_type", "embedded record")),
                         posted=posted.isoformat() if posted else "", close=f"Due: {due}" if due else "",
                         url=link, text=_clean(str(r.get(f["desc"]) or ""))[:1500], evidence="page"))
+        if ch.get("skip_undated"):
+            out[-1]["modified"] = out[-1]["posted"]  # a draft reported before is news once it has a date
     ctx["log"].append(f"{ch['id']}: embedded data read without a browser, {len(seen)} records, "
                       f"{len(out)} kept, {dropped} dropped by date")
+    if ch.get("skip_undated") and seen and undated == len(seen):
+        _hand_off(ctx, ch, f"none of the {len(seen)} embedded records has a date in {f['posted']}; the layout may have changed")
     return out
 
 
@@ -1715,6 +1746,43 @@ def due(ch: dict, state: dict) -> bool:
     return not last or (_today() - dt.date.fromisoformat(last)).days >= every
 
 
+def _merged_notes(r: dict) -> list[str]:
+    """What the records merged into r say that r does not: another title, or a date r does not show."""
+    def plain(s):
+        return re.sub(r"[^a-z0-9]", "", s.lower())
+    notes, titles, shown = [], [plain(r["title"])], _all_dates(r["close"])
+    for m in r.get("merged", []):
+        title, close = plain(m["title"]), m["close"]
+        new_title = title and not any(title in t or t in title for t in titles)
+        new_dates = _all_dates(close) - shown
+        if new_title or new_dates:
+            notes.append(f"{m['title']} ({m['channel']})" + (f", close/deadlines: {close}" if close else "") + f" {m['url']}")
+            titles.append(title)
+            shown |= new_dates
+    return notes
+
+
+def _change(r: dict) -> str:
+    """Why an item that was shown before is shown again, or "" for a new item."""
+    why = []
+    if r.get("new_dates"):
+        exact = {d.isoformat() for d in _all_dates(r["close"])}
+        why.append(f"shown before, new {'deadline' if exact >= set(r['new_dates']) else 'date'}: {', '.join(r['new_dates'])}")
+    if r.get("was_merged"):
+        why.append("shown before as part of another item")
+    if r.get("listed_again"):
+        why.append("shown before, listed again")
+    if r.get("edited"):
+        kind = r["uid"].split(":", 1)[0]
+        if kind not in ("gg", "br") or any(p.get("edited") for p in r.get("merged_pages", [])):
+            why.append("edited since it was last shown")
+        elif r.get("redated"):
+            why.append("shown before, new posting date")
+        else:
+            why.append("now open, shown before as a forecast" if kind == "gg" else "now published, shown before as a draft")
+    return ", ".join(why)
+
+
 def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -> str:
     lines = [f"# Funding scan, {_today().isoformat()}", "",
              f"Profile: {ctx['profile']}. Window: last {args.since_days} days. "
@@ -1731,11 +1799,15 @@ def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -
         grp = sorted([r for r in items if r["bucket"] == key], key=lambda r: -r["score"])
         lines += [f"## {label} ({len(grp)})", ""]
         for r in grp:
+            edited = [p["url"] for p in r.get("merged_pages", []) if p.get("edited")]
             if key in ("low", "filtered"):
-                fl = f" [{'; '.join(r['flags'])}]" if r["flags"] else ""
-                lines.append(f"- {r['title']} ({r['agency'] or r['channel']}, {r['number'] or r['evidence']}){fl} {r['url']}")
+                fl = (f" [{_change(r)}]" if _change(r) else "") \
+                    + (f" [{'; '.join(r['flags'])}]" if r["flags"] else "")
+                lines.append(f"- {r['title']} ({r['agency'] or r['channel']}, {r['number'] or r['evidence']}){fl} {r['url']}"
+                             + (f" Edited page: {', '.join(edited)}" if edited else "")
+                             + "".join(f" Also: {n}" for n in _merged_notes(r)))
                 continue
-            lines.append(f"### {r['title']}")
+            lines.append(f"### {r['title']}{f' ({_change(r)})' if _change(r) else ''}")
             lines.append(f"- Agency: {r['agency'] or 'n/a'} | Number: {r['number'] or 'n/a'} | Type: {r['doc_type']} | Evidence: {r['evidence']} ({r['channel']})")
             lines.append(f"- Posted: {r['posted'] or 'not given'} | Close/deadlines: {r['close'] or 'not given'}")
             for f, lab in (("response_desc", "Deadline note"), ("instrument", "Instrument"),
@@ -1744,6 +1816,8 @@ def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -
                     lines.append(f"- {lab}: {r[f]}")
             lines.append(f"- Score {r['score']} ({r['scored_on']}). A: {', '.join(r['hits']['a']) or '-'} | B: {', '.join(r['hits']['b']) or '-'} | C: {', '.join(r['hits']['c']) or '-'}")
             lines.append(f"- {r['url']}")
+            lines += [f"- Edited page: {u}" for u in edited]
+            lines += [f"- Also: {n}" for n in _merged_notes(r)]
             lines.append("")
         lines.append("")
     if ctx.get("agent_checks"):
@@ -1860,6 +1934,9 @@ def dedupe(items: list[dict]) -> list[dict]:
                     and not (k.startswith("title:") and (_different(index[k], r) or _same_label(index[k], r)))), None)
         if hit:
             hit.setdefault("also_in", []).append(r["channel"])
+            hit.setdefault("merged", []).append({k: r.get(k) or "" for k in ("uid", "channel", "title", "url", "close", "text", "due")})
+            if r.get("modified"):
+                hit.setdefault("merged_pages", []).append({k: r[k] for k in ("uid", "modified", "url", "unread") if k in r})
             for f in ("close", "text", "posted", "number"):
                 if not hit.get(f) and r.get(f):
                     hit[f] = r[f]
@@ -1869,6 +1946,79 @@ def dedupe(items: list[dict]) -> list[dict]:
         for k in keys:
             index.setdefault(k, hit)
     return out
+
+
+def _local_time(s: str) -> dt.datetime | None:
+    """A timestamp such as a sitemap lastmod as local time, or None when it has no time of day."""
+    try:
+        t = dt.datetime.fromisoformat(re.sub(r"Z$", "+00:00", s)) if "T" in s else None
+        return t.astimezone().replace(tzinfo=None) if t and t.tzinfo else t
+    except (ValueError, OverflowError, OSError):  # Windows raises OSError for years it cannot convert
+        return None
+
+
+def _edited_after(modified: str, seen: str) -> bool:
+    """Whether an edit date is later than the local time an item was reported. A date with no time
+    of day counts only from the next day."""
+    a, b = _local_time(modified), _local_time(seen)
+    if a and b:
+        return a > b
+    d = _parse_date(modified)
+    return bool(d) and d.isoformat() > seen[:10]
+
+
+def _is_news(r: dict, state: dict) -> bool:
+    """Whether an item is new, or was reported before and has changed since then: a new deadline
+    (_new_dates), a new posting (_listed_again), or a new "modified" value. Pages of channels with
+    report_updates have one (the lastmod), and so do calls that are open on Grants.gov (the posting date, which is later than the report when that was a forecast
+    with the same id). Sets "edited" on the item and on the page. state["modified"] holds the value
+    last handled. A record reported before that was kept, alone or inside another record, is
+    compared by time."""
+    seen, known = state["seen"], state.get("modified", {})
+    if new := _new_dates(r, state):
+        r["new_dates"] = new
+    if r["uid"] not in seen:
+        if not new and _place(r) in state.get("deadlines", {}):
+            r["was_merged"] = True  # shown before inside another item, which is not in the results now
+        return True
+    if _listed_again(r, seen):
+        r["listed_again"] = True
+    for p in [r] + r.get("merged_pages", []):
+        if not p.get("modified"):
+            continue
+        last = known.get(p["uid"])
+        if last:
+            changed = p["modified"] != last and (_local_time(p["modified"]) or p["modified"]) != (_local_time(last) or last)
+        else:
+            changed = _edited_after(p["modified"], seen.get(p["uid"], seen[r["uid"]]))
+        if changed:
+            p["edited"] = r["edited"] = True
+            p["redated"] = bool(last)  # it had a date before, so a call was no forecast and no draft
+    return bool(r.get("edited") or r.get("new_dates") or r.get("listed_again"))
+
+
+def _new_dates(r: dict, state: dict) -> list[str]:
+    """Upcoming deadlines that an item did not show when it was last read. state["deadlines"] holds the
+    upcoming dates last read, for each channel and address, also of records that were merged into others.
+    A record merged into r counts when it was read before too, or is another document of r's channel:
+    another source that begins to list the call is not a change. An item that was shown before these
+    dates were kept has none, and sets them now."""
+    known = state.get("deadlines", {})
+    group = [r] + r.get("merged", [])
+    before = {d for p in group for d in known.get(_place(p), [])}
+    return sorted({d for p in group if _place(p) in known or _place(r) in known and p["channel"] == r["channel"]
+                   for d in p.get("due") or []} - before)
+
+
+def _place(r: dict) -> str:
+    return f"{r.get('channel', '')} {r['uid']}"
+
+
+def _listed_again(r: dict, seen: dict) -> bool:
+    """Whether a feed or a dated list posted the same address again more than 120 days after it was
+    reported: a new yearly or half-yearly round."""
+    d = _parse_date(r.get("listed"))
+    return bool(d) and d <= _today() and (d - dt.date.fromisoformat(seen[r["uid"]][:10])).days > 120
 
 
 _FAIL_RX = re.compile(r"failed: |HTTP \d{3}|unparseable feed")
@@ -1924,6 +2074,8 @@ def cmd_scan(prof: dict, args) -> int:
     out_dir, target = args.out_dir.resolve(), args.state.resolve() if args.state else None
     state = load_state(args.state)
     ctx["state"], ctx["stateful"] = state, bool(args.state)
+    # Handlers also return the older items that were read before, marked "old".
+    ctx["seen"] = {*state["seen"], *(k.split(" ", 1)[1] for k in state.get("deadlines", {}))} if args.state else set()
     items, manual = [], []
     failed, blocked, refused, thin = [], [], [], []
     ran_ok, challenge_runs, streaks = [], {}, {}  # applied to state once the run knows the network was up
@@ -1995,8 +2147,17 @@ def cmd_scan(prof: dict, args) -> int:
         elif ch["id"] not in ctx.get("partial", ()):
             ran_ok.append(ch["id"])
 
+    read = [r for r in items if not r.get("watch")]
+    for r in read:  # records from data fields have their deadlines in "close"
+        r.setdefault("due", sorted(d.isoformat() for d in _all_dates(r["close"]) if d > _today()))
+    # An item older than the window counts only when it changed. The others stay out of merges.
+    items = [r for r in items if not r.get("old") or _new_dates(r, state) or r["uid"] in state["seen"] and _is_news(r, state)]
     # Page-watch items stand for a page, not an opportunity: never merge them with other records.
-    items = dedupe([r for r in items if not r.get("watch")]) + [r for r in items if r.get("watch")]
+    items = found = dedupe([r for r in items if not r.get("watch")]) + [r for r in items if r.get("watch")]
+    if args.state:
+        # Page-watch items skip this: their snapshot already decides whether there is news.
+        items = [r for r in found if r.get("watch") or _is_news(r, state) or args.include_seen]
+        ctx["log"].append(f"state: {len(found) - len(items)} previously seen items suppressed")
     for r in items:
         score(r, prof)
     if args.details:
@@ -2031,15 +2192,26 @@ def cmd_scan(prof: dict, args) -> int:
             r["flags"] = r.get("flags", [])
 
     if args.state:
-        before = len(items)
-        # Page-watch items skip this: their snapshot already decides whether there is news.
-        items = [r for r in items if r.get("watch") or r["uid"] not in state["seen"]] \
-            if not args.include_seen else items
-        ctx["log"].append(f"state: {before - len(items)} previously seen items suppressed")
         now = _now().isoformat(timespec="seconds")
+        for r in found:
+            for p in [r] + r.get("merged_pages", []):
+                if p.get("modified") and not p.get("unread"):
+                    state["seen"].setdefault(p["uid"], now)
+                    state.setdefault("modified", {})[p["uid"]] = p["modified"]
         for r in items:
             if not r.get("watch") and not r.get("unread"):
                 state["seen"].setdefault(r["uid"], now)
+                if r.get("listed_again"):
+                    state["seen"][r["uid"]] = now
+        held = {_place(p) for r in items if r.get("unread") for p in [r] + r.get("merged", [])}
+        dates: dict[str, set] = {}
+        for r in read:
+            if _place(r) not in held and not r.get("unread"):
+                dates.setdefault(_place(r), set()).update(r.get("dates") or r["due"])  # one address can be listed twice
+        kept = state.setdefault("deadlines", {})
+        for k, v in dates.items():
+            # A page that shows no date this time may have failed to load, so its last dates are kept.
+            kept[k] = sorted(v) or [d for d in kept.get(k, []) if d > today]
         for cid, snap in ctx.get("pages", {}).items():
             if cid not in failed:
                 state.setdefault("pages", {})[cid] = snap
@@ -2111,6 +2283,9 @@ def cmd_scan(prof: dict, args) -> int:
     if network_down:
         print(f"WARNING: {NETWORK_HINT}", file=sys.stderr)
 
+    for r in items:
+        if why := _change(r):
+            r["change"] = why
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / f"funding-scan-{stamp}.md").write_text(render(items, ctx, prof, args, manual), encoding="utf-8")
     (out_dir / f"funding-scan-{stamp}.json").write_text(json.dumps(items, indent=1, default=str), encoding="utf-8")
