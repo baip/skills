@@ -374,11 +374,26 @@ tags = ["defense"]
 [[channel]]
 id = "web-doe-science"
 name = "DOE Office of Science funding page"
-covers = "Open Office of Science FOAs and national laboratory announcements (PDF links)"
+covers = "All open Office of Science funding opportunity announcements (PDF links)"
 means = "web"
 handler = "web"
-url = "https://science.osti.gov/Funding-Opportunities"
-link_pattern = "/grants/pdf/(foas|lab-announcements)/"
+url = "https://science.osti.gov/grants/FOAs/Open"
+link_pattern = "/grants/pdf/foas/"
+use_section_dates = false        # the page prints a posting date and a deadline for each call, so older open calls would be dropped
+agency = "DOE Office of Science"
+frequency = "weekly"
+enabled = false
+tags = ["energy", "physical sciences"]
+
+[[channel]]
+id = "web-doe-science-labs"
+name = "DOE Office of Science laboratory announcements"
+covers = "All open national laboratory announcements (PDF links)"
+means = "web"
+handler = "web"
+url = "https://science.osti.gov/grants/Lab-Announcements/Open"
+link_pattern = "/grants/pdf/lab-announcements/"
+use_section_dates = false
 agency = "DOE Office of Science"
 frequency = "weekly"
 enabled = false
