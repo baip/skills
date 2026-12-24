@@ -334,6 +334,349 @@ def sitemap(entries, tag="url", cdata=False):
     return f'<?xml version="1.0" encoding="UTF-8"?>\n<{root}>\n{rows}</{root}>'
 
 
+class Sitemap(Base):
+    RECENT, OLD = "2027-01-08T10:00:00+00:00", "2026-06-01T10:00:00+00:00"
+
+    def site(self, cdata, **kw):
+        PAGES["/sitemap.xml"] = (200, sitemap([("/page-sitemap.xml", self.RECENT), ("/people-sitemap.xml", self.RECENT)],
+                                              "sitemap", cdata))
+        PAGES["/page-sitemap.xml"] = (200, sitemap([("/awards/a/", self.RECENT), ("/awards/b/", self.OLD),
+                                                    ("/contact/", self.RECENT)], cdata=cdata))
+        PAGES["/people-sitemap.xml"] = (200, sitemap([("/awards/person/", self.RECENT)], cdata=cdata))
+        PAGES["/awards/a/"] = (200, page("Award A", FILLER))
+        PAGES["/awards/person/"] = (200, page("Person", FILLER))
+        return channel("s", "/sitemap.xml", handler="sitemap", sitemap_pattern=r"/page-sitemap\.xml$",
+                       loc_pattern="/awards/", page_delay=0, **kw)
+
+    def test_plain_and_cdata_sitemaps_read_the_same(self):
+        got = {}
+        for cdata in (False, True):
+            _, summary, items = self.run_scan(profile(self.site(cdata)), state=False)
+            self.assertEqual(summary["agent_checks"], [])
+            self.assertIn("s: 2 matching sitemap URLs, 1 modified in window, 1 fetched", summary["log"])
+            got[cdata] = [(r["uid"], r["title"], r["posted"], r["url"]) for r in items]
+        self.assertEqual(got[False], [(f"web:{BASE}/awards/a/", "Award A", "2027-01-08", f"{BASE}/awards/a/")])
+        self.assertEqual(got[True], got[False])
+
+    def test_cdata_with_inner_and_outer_spaces(self):
+        PAGES["/sitemap.xml"] = (200, f"<urlset><url><loc> <![CDATA[ {BASE}/awards/a/ ]]> </loc></url></urlset>")
+        PAGES["/awards/a/"] = (200, page("Award A", FILLER))
+        ch = channel("s", "/sitemap.xml", handler="sitemap", loc_pattern="/awards/a/$", page_delay=0)
+        _, _, items = self.run_scan(profile(ch), state=False)
+        self.assertEqual([r["url"] for r in items], [f"{BASE}/awards/a/"])
+
+    def hand_off(self, ch):
+        _, summary, items = self.run_scan(profile(ch), state=False)
+        self.assertEqual(items, [])
+        self.assertEqual(summary["failed_channels"], [])
+        return [e["reason"] for e in summary["agent_checks"]]
+
+    def test_unreadable_sitemap_is_handed_off(self):
+        for body in ("<html><body>moved</body></html>", '<urlset><url><loc href="x"/></url></urlset>',
+                     '<sitemapindex><sitemap><loc href="x"/></sitemap></sitemapindex>'):
+            PAGES["/sitemap.xml"] = (200, body)
+            for kw in ({}, {"newest_sitemaps": 2}):
+                reasons = self.hand_off(channel("s", "/sitemap.xml", handler="sitemap", **kw))
+                self.assertEqual(len(reasons), 1)
+                self.assertIn("no address could be read", reasons[0])
+
+    def test_moved_pages_and_renamed_child_sitemaps_are_handed_off(self):
+        ch = self.site(True)
+        ch["loc_pattern"] = "/old-path/"
+        self.assertIn("only 0 of its 3 addresses match loc_pattern, and at least 1 should", self.hand_off(ch)[0])
+        ch["min_matches"] = 0
+        self.assertEqual(self.hand_off(ch), [])
+        ch["sitemap_pattern"] = "/old-sitemap"
+        self.assertIn("none of the 2 child sitemaps matches sitemap_pattern", self.hand_off(ch)[0])
+
+    def test_one_missing_page_is_handed_off_and_the_rest_reported(self):
+        ch = self.site(True, min_matches=2, report_updates=True)
+        self.assertEqual(self.run_scan(profile(ch))[1]["agent_checks"], [])
+        PAGES["/page-sitemap.xml"] = (200, sitemap([("/awards/a/", "2027-01-09T10:00:00+00:00"),
+                                                    ("/dates/", self.RECENT)], cdata=True))
+        for expected in (1, 0):  # handed off every run, while the page itself is reported once
+            _, summary, items = self.run_scan(profile(ch))
+            self.assertEqual(len(items), expected)
+            reason = summary["agent_checks"][0]["reason"]
+            self.assertIn("only 1 of its 2 addresses", reason)
+            self.assertIn(f"Matched: {BASE}/awards/a/", reason)
+            self.assertEqual(summary["failed_channels"], [])
+            self.assertEqual(self.state()["last_run"]["s"], TODAY.isoformat())
+
+    def test_unread_child_sitemaps_are_named_as_the_cause(self):
+        ch = self.site(True, max_sitemaps=2, min_matches=5)
+        ch["sitemap_pattern"] = "sitemap"
+        self.assertIn("1 child sitemaps were left unread by max_sitemaps",
+                      self.run_scan(profile(ch), state=False)[1]["agent_checks"][0]["reason"])
+
+    def test_no_match_is_normal_with_newest_sitemaps(self):
+        ch = self.site(False, newest_sitemaps=1)
+        ch["loc_pattern"] = "/call-for-proposals/"
+        self.assertEqual(self.hand_off(ch), [])
+
+    def test_quiet_week_is_not_a_hand_off(self):
+        ch = self.site(True)
+        ch["loc_pattern"] = "/awards/b/"
+        self.assertEqual(self.hand_off(ch), [])
+
+    def test_failed_child_sitemap_is_a_failure_not_a_hand_off(self):
+        ch = self.site(True)
+        del PAGES["/page-sitemap.xml"]
+        _, summary, _ = self.run_scan(profile(ch), state=False)
+        self.assertEqual(summary["failed_channels"], ["s"])
+        self.assertEqual(summary["agent_checks"], [])
+
+    def test_deadline_regex_picks_the_named_column(self):
+        PAGES["/sitemap.xml"] = (200, sitemap([("/awards/a/", self.RECENT)], cdata=True))
+        PAGES["/awards/a/"] = (200, page("Dates", "<table><tr><th>Deadline</th><th>National</th><th>Overseas</th></tr>"
+                                         "<tr><td>Exceptions Due*</td><td>Nov 11, 2027</td><td>Jul 7, 2027</td></tr>"
+                                         "<tr><td>Nominations Due*</td><td>Dec 9, 2027</td><td>Jul 28, 2027</td></tr></table>"))
+        ch = channel("s", "/sitemap.xml", handler="sitemap", page_delay=0,
+                     deadline_regex=r"Deadline National .*?Nominations Due\*?\s*([A-Z][a-z]+ \d{1,2}, \d{4})")
+        self.assertEqual(self.run_scan(profile(ch), state=False)[2][0]["close"], "Deadline: Dec 9, 2027")
+        self.assertEqual(self.run_scan(profile(ch), state=False)[1]["agent_checks"], [])
+        ch["deadline_regex"] = r"nominations due\* Dec 9, 2027"  # no group, other letter case
+        self.assertEqual(self.run_scan(profile(ch), state=False)[2][0]["close"], "Deadline: Nominations Due* Dec 9, 2027")
+        ch["deadline_regex"] = r"Deadline Overseas (\d+)"
+        _, summary, items = self.run_scan(profile(ch), state=False)
+        self.assertEqual(items[0]["close"], "")
+        self.assertIn(f"upcoming dates are shown on {BASE}/awards/a/", summary["agent_checks"][0]["reason"])
+        ch["deadline_regex"] = r"Nominations Due\*?( by)?"  # an optional group that stays empty
+        self.assertEqual(self.run_scan(profile(ch), state=False)[2][0]["close"], "Deadline: Nominations Due*")
+
+    def test_deadline_regex_is_not_missed_on_pages_without_upcoming_dates(self):
+        ch = self.site(True, deadline_regex=r"Nominations Close (\w+ \d+, \d{4})")
+        for text, expected in (("Nominations were due December 2, 2026.", 0), ("Nominations are due December 2, 2027.", 1)):
+            PAGES["/awards/a/"] = (200, page("Award A", FILLER + f"<p>{text}</p>"))
+            self.assertEqual(len(self.run_scan(profile(ch), state=False)[1]["agent_checks"]), expected, text)
+
+    def test_page_that_cannot_be_fetched_is_handed_off(self):
+        ch = self.site(True)
+        stub = '<html><head><meta http-equiv="refresh" content="0;url=/x"/><title>Redirecting to /x</title></head></html>'
+        for answer in ((404, "gone"), (200, stub)):
+            PAGES["/awards/a/"] = answer
+            _, summary, items = self.run_scan(profile(ch), state=False)
+            self.assertEqual([e["reason"] for e in summary["agent_checks"]],
+                             [f"1 new or edited pages could not be fetched: {BASE}/awards/a/"])
+            self.assertEqual(([r["title"] for r in items], summary["failed_channels"]), (["a"], []))
+
+    def test_check_says_when_a_channel_with_items_is_handed_off(self):
+        for need, label in ((2, "- s: OK (1 items)"), (3, "- s: OK, but also handed to the agent (1 items)")):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                scan.cmd_check(profile(self.site(True, min_matches=need)), argparse.Namespace(channel=None, blocked=False))
+            self.assertIn(label, buf.getvalue())
+
+    def test_default_deadline_text(self):
+        ch = self.site(True)
+        PAGES["/awards/a/"] = (200, page("Award A", "<p>Deadline: March 5, 2027</p>"))
+        self.assertIn("March 5, 2027", self.run_scan(profile(ch), state=False)[2][0]["close"])
+
+    def test_repeated_address_counts_once_and_no_lastmod_keeps_the_plain_uid(self):
+        PAGES["/sitemap.xml"] = (200, sitemap([("/awards/a/", ""), ("/awards/a/", "")]))
+        PAGES["/awards/a/"] = (200, page("Award A", FILLER))
+        ch = channel("s", "/sitemap.xml", handler="sitemap", page_delay=0, min_matches=2, report_updates=True)
+        _, summary, items = self.run_scan(profile(ch), state=False)
+        self.assertIn("only 1 of its 2 addresses", summary["agent_checks"][0]["reason"])
+        self.assertEqual({r["uid"] for r in items}, {f"web:{BASE}/awards/a/"})
+
+    def test_failed_child_beside_a_good_one_is_handed_off(self):
+        ch = self.site(True)
+        ch["sitemap_pattern"] = "sitemap"
+        del PAGES["/people-sitemap.xml"]
+        PAGES["/page-sitemap.xml"] = (200, sitemap([("/awards/a/", self.RECENT)], cdata=True))
+        _, summary, items = self.run_scan(profile(ch), state=False)
+        self.assertEqual(len(items), 1)
+        self.assertIn("a child sitemap could not be read", summary["agent_checks"][0]["reason"])
+
+    def test_nested_index_without_a_matching_child_is_fine_when_others_match(self):
+        ch = self.site(True)
+        PAGES["/sitemap.xml"] = (200, sitemap([("/page-sitemap.xml", self.RECENT), ("/x/page-sitemap.xml", self.RECENT)],
+                                              "sitemap", True))
+        PAGES["/x/page-sitemap.xml"] = (200, sitemap([("/other.xml", self.RECENT)], "sitemap", True))
+        self.assertEqual(self.run_scan(profile(ch), state=False)[1]["agent_checks"], [])
+
+    def edit(self, mod, path="/awards/a/"):
+        PAGES["/page-sitemap.xml"] = (200, sitemap([(path, mod)], cdata=True))
+
+    def test_report_updates_repeats_only_changed_pages(self):
+        for flag, expected in ((False, 0), (True, 1)):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            ch = self.site(True, report_updates=flag)
+            _, _, items = self.run_scan(profile(ch))
+            self.assertEqual([r.get("edited") for r in items], [None])
+            self.assertEqual(len(self.run_scan(profile(ch))[2]), 0)
+            self.edit("2027-01-08T18:00:00+00:00")
+            self.assertEqual([r.get("edited") for r in self.run_scan(profile(ch))[2]], [True] * expected)
+            self.assertEqual(len(self.run_scan(profile(ch))[2]), 0)
+
+    def test_switching_report_updates_on_repeats_only_later_edits(self):
+        seen = "2027-01-06T12:00:00"
+        utc = dt.datetime.fromisoformat(seen).astimezone(dt.timezone.utc)
+        for mod, expected in ((utc - dt.timedelta(minutes=1), 0), (utc + dt.timedelta(minutes=1), 1)):
+            for text in (mod.isoformat(), mod.strftime("%Y-%m-%dT%H:%M:%S.123Z")):
+                ch = self.site(True, report_updates=True)
+                self.edit(text)
+                (self.dir / "state.json").write_text(json.dumps({"seen": {f"web:{BASE}/awards/a/": seen}, "last_run": {}}))
+                self.assertEqual(len(self.run_scan(profile(ch))[2]), expected, text)
+                self.assertEqual(self.state()["modified"], {f"web:{BASE}/awards/a/": text})
+                self.assertEqual(len(self.run_scan(profile(ch))[2]), 0)
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "needs time.tzset")
+    def test_edit_times_are_compared_in_local_time(self):
+        old = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "America/New_York"  # 14:00 UTC is 09:00 there
+            time.tzset()
+            self.assertTrue(scan._edited_after("2027-01-06T14:00:00Z", "2027-01-06T08:30:00"))
+            self.assertFalse(scan._edited_after("2027-01-06T14:00:00Z", "2027-01-06T09:30:00"))
+        finally:
+            os.environ.pop("TZ") if old is None else os.environ.update(TZ=old)
+            time.tzset()
+
+    def test_same_moment_in_another_notation_is_not_an_edit(self):
+        state = {"seen": {"web:u": "2027-01-01T00:00:00"}, "modified": {"web:u": "2027-01-08T10:00:00Z"}}
+        for mod, expected in (("2027-01-08T10:00:00+00:00", False), ("2027-01-08T05:00:00-05:00", False), ("2027-01-08T10:00:01Z", True)):
+            self.assertEqual(scan._is_news({"uid": "web:u", "modified": mod}, state), expected, mod)
+
+    def test_page_with_a_temporary_error_is_reported_again(self):
+        """HTTP 500 may pass, so the edit is kept for the next run. HTTP 404 gives the same answer
+        next time, so it is handed off once."""
+        for code, again in ((500, True), (404, False)):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            ch = self.site(True, report_updates=True)
+            PAGES["/awards/a/"] = (code, "no")
+            with mock.patch.object(scan.time, "sleep"):
+                _, summary, items = self.run_scan(profile(ch))
+            self.assertEqual((len(items), summary["partly_failed_channels"]), (1, ["s"] if again else []))
+            self.assertEqual(len(summary["agent_checks"]), 1)
+            PAGES["/awards/a/"] = (200, page("Award A", FILLER))
+            self.assertEqual([r["title"] for r in self.run_scan(profile(ch))[2]], ["Award A"] if again else [])
+            self.assertEqual(self.run_scan(profile(ch))[2], [])
+
+    def test_page_that_keeps_failing_is_given_up_after_three_runs(self):
+        ch = self.site(True, report_updates=True)
+        PAGES["/awards/a/"] = (429, "later")
+        got = [self.run_scan(profile(ch)) for _ in range(5)]
+        self.assertEqual([len(items) for _, _, items in got], [1, 1, 1, 0, 0])
+        self.assertEqual([len(x["agent_checks"]) for _, x, _ in got], [1, 1, 1, 0, 0])
+        self.assertEqual([x["partly_failed_channels"] for _, x, _ in got], [["s"], ["s"], [], [], []])
+        self.assertNotIn("page_tries", self.state())
+
+    def test_page_that_keeps_failing_is_given_up_with_a_split_profile_too(self):
+        """Another profile with the same state file does not start the count again."""
+        ch = self.site(True, report_updates=True)
+        PAGES["/awards/a/"], PAGES["/other"] = (500, "no"), (200, page("Other", FILLER))
+        got = []
+        with mock.patch.object(scan.time, "sleep"):
+            for _ in range(5):
+                got.append(len(self.run_scan(profile(ch))[2]))
+                self.run_scan(profile(channel("o", "/other")))
+        self.assertEqual(got, [1, 1, 1, 0, 0])
+        self.assertNotIn("page_tries", self.state())
+
+    def test_blocked_page_is_not_kept_for_the_next_run(self):
+        ch = self.site(True, report_updates=True)
+        PAGES["/awards/a/"] = (200, "<title>Just a moment...</title>")
+        _, summary, _ = self.run_scan(profile(ch))
+        self.assertEqual((len(summary["agent_checks"]), summary["partly_failed_channels"]), (1, []))
+
+    def test_reported_pages_outside_the_window_are_not_fetched(self):
+        ch = self.site(True, report_updates=True)
+        self.edit("2026-12-20T10:00:00Z")
+        (self.dir / "state.json").write_text(json.dumps({"seen": {f"web:{BASE}/awards/a/": "2026-12-26T09:00:00"}, "last_run": {}}))
+        self.assertIn("s: 1 matching sitemap URLs, 0 modified in window, 0 fetched", self.run_scan(profile(ch))[1]["log"])
+
+    def test_error_on_an_unchanged_page_is_no_news(self):
+        ch = self.site(True, report_updates=True)
+        self.run_scan(profile(ch))
+        PAGES["/awards/a/"] = (429, "later")
+        _, summary, items = self.run_scan(profile(ch))
+        self.assertEqual((items, summary["agent_checks"], summary["partly_failed_channels"]), ([], [], []))
+
+    def test_edit_of_a_reported_page_before_the_window_is_shown(self):
+        for flag, expected in ((True, 1), (False, 0)):
+            ch = self.site(True, report_updates=flag, frequency="weekly")
+            self.edit("2026-12-30T10:00:00Z")
+            (self.dir / "state.json").write_text(json.dumps({"seen": {f"web:{BASE}/awards/a/": "2026-12-26T09:00:00"},
+                                                             "last_run": {"s": "2027-01-03"}}))
+            self.assertEqual([r["edited"] for r in self.run_scan(profile(ch))[2]], [True] * expected)
+            scan._today = lambda: TODAY + dt.timedelta(days=7)
+            self.assertEqual(self.run_scan(profile(ch))[2], [])
+            scan._today = lambda: TODAY
+
+    def test_max_pages_reaches_every_edited_page_over_several_runs(self):
+        ch = self.site(True, report_updates=True, max_pages=2)
+        mods = {f"/awards/{i}/": f"2027-01-0{i}T10:00:00Z" for i in range(4, 9)}
+        PAGES.update({p: (200, page("Page " + p, FILLER)) for p in mods})
+        PAGES["/page-sitemap.xml"] = (200, sitemap(list(mods.items()), cdata=True))
+        got = [[r["url"][-2] for r in self.run_scan(profile(ch))[2]] for _ in range(4)]
+        self.assertEqual(got, [["8", "7"], ["6", "5"], ["4"], []])
+        self.assertEqual(self.state()["last_run"]["s"], TODAY.isoformat())
+
+    def test_address_listed_twice_is_not_always_edited(self):
+        ch = self.site(True, report_updates=True)
+        PAGES["/page-sitemap.xml"] = (200, sitemap([("/awards/a/", "2027-01-08"), ("/awards/a/", "2027-01-07")], cdata=True))
+        self.assertEqual([r["posted"] for r in self.run_scan(profile(ch))[2]], ["2027-01-08"])
+        self.assertEqual(self.run_scan(profile(ch))[2], [])
+
+    def test_failed_child_keeps_the_days_for_the_next_run(self):
+        ch = self.site(True)
+        ch["sitemap_pattern"] = "sitemap"
+        people = PAGES.pop("/people-sitemap.xml")
+        self.assertEqual(self.run_scan(profile(ch))[1]["partly_failed_channels"], ["s"])
+        self.assertEqual(self.state()["last_run"]["s"], "2027-01-02")  # as if it had run before these days
+        PAGES["/people-sitemap.xml"] = people
+        self.assertEqual([r["title"] for r in self.run_scan(profile(ch))[2]], ["Person"])
+
+    def test_include_seen_shows_everything(self):
+        ch = self.site(True, report_updates=True)
+        self.run_scan(profile(ch))
+        self.assertEqual(len(self.run_scan(profile(ch), include_seen=True)[2]), 1)
+
+    def test_edited_after(self):
+        for mod, expected in (("2027-01-06", False), ("2027-01-07", True), ("2027-01-06T11:59", False),
+                              ("2027-01-06T12:01", True), ("2027-01-05Tnoon", False), ("unknown", False)):
+            self.assertEqual(scan._edited_after(mod, "2027-01-06T12:00:00"), expected, mod)
+
+    def test_edit_of_a_page_merged_into_another_record(self):
+        """A page and a feed item with the same opportunity number are one record. The page's later
+        edit is news even when the feed item was seen, and an unchanged page is not."""
+        feed = ("<rss><channel><item><title>Grant DE-FOA-0001234 announced</title><link>http://x/feed</link>"
+                "<guid>g1</guid><pubDate>Fri, 08 Jan 2027 10:00:00 GMT</pubDate></item></channel></rss>")
+        PAGES["/feed"] = (200, feed)
+        ch = self.site(True, report_updates=True)
+        PAGES["/awards/a/"] = (200, page("Award DE-FOA-0001234", FILLER))
+        prof = profile(channel("f", "/feed", handler="rss"), ch)
+        self.assertEqual([(r["channel"], r.get("also_in")) for r in self.run_scan(prof)[2]], [("f", ["s"])])
+        self.assertEqual(self.run_scan(prof)[2], [])
+        self.edit("2027-01-09T10:00:00+00:00")
+        self.assertEqual([r["edited"] for r in self.run_scan(prof)[2]], [True])
+        self.assertIn("(edited since it was last shown)", self.md)
+        self.assertIn(f"- Edited page: {BASE}/awards/a/", self.md)
+        self.assertEqual(self.run_scan(prof)[2], [])
+
+    def test_new_record_with_an_edited_page_is_new_not_edited(self):
+        state = {"seen": {"web:u": "2027-01-01T00:00:00"}, "modified": {"web:u": "2027-01-01"}}
+        rec = {"uid": "rss:n", "merged_pages": [{"uid": "web:u", "modified": "2027-01-08", "url": "u"}]}
+        self.assertTrue(scan._is_news(rec, state))
+        self.assertNotIn("edited", rec)
+
+    def test_page_reported_only_inside_another_record_before_the_switch(self):
+        state = {"seen": {"rss:n": "2027-01-05T00:00:00"}}
+        for mod, expected in (("2027-01-04", False), ("2027-01-08", True)):
+            rec = {"uid": "rss:n", "merged_pages": [{"uid": "web:u", "modified": mod, "url": "u"}]}
+            self.assertEqual(scan._is_news(rec, state), expected)
+
+    def test_pages_left_out_by_max_pages_are_handed_off(self):
+        ch = self.site(True, max_pages=1)
+        PAGES["/page-sitemap.xml"] = (200, sitemap([("/awards/b/", self.RECENT), ("/awards/a/", "2027-01-09")], cdata=True))
+        _, summary, items = self.run_scan(profile(ch), state=False)
+        self.assertEqual([r["url"] for r in items], [f"{BASE}/awards/a/"])  # the newest
+        self.assertEqual([e["reason"] for e in summary["agent_checks"]],
+                         [f"1 new or edited pages were left out by max_pages: {BASE}/awards/b/"])
+
+
 FEED = ("<rss><channel><item><title>{title}</title><link>{link}</link><pubDate>Fri, 08 Jan 2027 10:00:00 GMT"
         "</pubDate></item></channel></rss>")
 
@@ -390,6 +733,15 @@ class Robustness(Base):
     def test_grants_gov_error_answer_is_a_failure_and_a_cut_list_is_handed_over(self):
         self.assertEqual(self.grants_gov(error="x")[1]["failed_channels"], ["gg"])
         self.assertIn("query 'q' has 1400 hits, only 1000 read", self.grants_gov(hitCount=1400, oppHits=[])[1]["agent_checks"][0]["reason"])
+
+    def test_partly_failed_run_ends_a_failure_streak(self):
+        (self.dir / "state.json").write_text(json.dumps({"seen": {}, "last_run": {}, "failures": {"s": {"count": 2, "since": "2027-01-01"}}}))
+        PAGES["/sitemap.xml"] = (200, sitemap([("/1.xml", ""), ("/2.xml", "")], "sitemap"))
+        PAGES["/1.xml"] = (200, sitemap([("/a/", "")]))
+        PAGES["/a/"] = (200, page("A", FILLER))
+        _, summary, _ = self.run_scan(profile(channel("s", "/sitemap.xml", handler="sitemap", page_delay=0)))
+        self.assertEqual(summary["partly_failed_channels"], ["s"])
+        self.assertEqual(self.state()["failures"], {})
 
     def test_newest_sam_notice_leads_and_is_news(self):
         def answer(*notices):
@@ -879,12 +1231,32 @@ class ShownAgain(Base):
         self.assertEqual([r.get("was_merged") for r in self.run_scan(profile(chans[1]))[2]], [True])
         self.assertIn("shown before as part of another item", self.md)
 
+    def test_pages_that_wait_are_all_read_in_the_end(self):
+        PAGES["/sitemap.xml"] = (200, sitemap([(f"/p{i}/", (TODAY - dt.timedelta(20 + i)).isoformat()) for i in range(40)]))
+        for i in range(40):
+            PAGES[f"/p{i}/"] = (200, page(f"P{i}", FILLER))
+        prof = profile(channel("s", "/sitemap.xml", handler="sitemap", page_delay=0, max_pages=15))
+        first = len(self.run_scan(prof, days=60)[2])
+        with mock.patch.object(self, "run_scan", lambda p, run=self.run_scan: run(p)):
+            later = self.weeks(prof, n=3)
+        self.assertEqual((first, len(self.state()["seen"]), len(later)), (15, 40, 10))
+
     def test_all_channels_and_a_wide_window(self):
         prof = profile(channel("f", "/feed", handler="rss", frequency="weekly"))
         PAGES["/feed"] = (200, "<rss><channel></channel></rss>")
         self.run_scan(prof)
         PAGES["/feed"] = (200, self.ITEM.format("Open", "Tue, 01 Dec 2026 10:00:00 GMT"))
         self.assertEqual([len(self.run_scan(prof, days=60, all_channels=a)[2]) for a in (False, True)], [0, 1])
+
+    def test_a_wide_scan_that_was_cut_short_is_as_wide_next_time(self):
+        prof = profile(channel("s", "/sitemap.xml", handler="sitemap", page_delay=0, max_pages=1))
+        PAGES["/sitemap.xml"] = (200, sitemap([("/a/", "2027-01-09")]))
+        for p in "abc":
+            PAGES[f"/{p}/"] = (200, page(p, FILLER))
+        self.run_scan(prof)
+        PAGES["/sitemap.xml"] = (200, sitemap([("/a/", "2027-01-09"), ("/b/", "2026-12-01"), ("/c/", "2026-12-02")]))
+        self.assertEqual([len(self.run_scan(prof, days=d)[2]) for d in (60, 8, 8)], [1, 1, 0])
+
 
 class Deadlines(Base):
     def test_a_merged_copy_that_adds_nothing_is_not_listed(self):
@@ -931,6 +1303,14 @@ class Deadlines(Base):
             "<pubDate>Fri, 08 Jan 2027 10:00:00 GMT</pubDate></item>" for i in (2, 3)) + "</channel></rss>")
         self.run_scan(profile(channel("f", "/feed", handler="rss")))
         self.assertRegex(self.md, r"\n- Letter 2 .* Also: Letter 3 .*March 3, 2027")
+
+    def test_child_sitemaps_left_unread_are_handed_over(self):
+        PAGES["/index.xml"] = (200, sitemap([(f"/s{i}.xml", "") for i in range(3)], tag="sitemap"))
+        for i in range(3):
+            PAGES[f"/s{i}.xml"] = (200, sitemap([(f"/a{i}/", "2020-01-01")]))
+        for n, expected in ((3, 1), (4, 0)):
+            _, summary, _ = self.run_scan(profile(channel("s", "/index.xml", handler="sitemap", max_sitemaps=n)), state=False)
+            self.assertEqual(len([e for e in summary["agent_checks"] if "left unread by max_sitemaps" in e["reason"]]), expected)
 
     def test_timestamps_count_as_dates(self):
         self.assertTrue(scan._ANY_DATE.search("2027-02-01T17:00:00-05:00"))

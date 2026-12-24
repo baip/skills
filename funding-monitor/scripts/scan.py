@@ -962,17 +962,38 @@ def h_web(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     return out
 
 
+def _page_deadline(body: str, ch: dict) -> str:
+    """Deadline text of a fetched page. deadline_regex (group 1 is the date) is for pages whose
+    layout _deadline_text misreads, such as a table with a deadline column for each program."""
+    if not ch.get("deadline_regex"):
+        return _close_text(body)
+    m = re.search(ch["deadline_regex"], body, re.I)
+    return f"Deadline: {(m.re.groups and m.group(1)) or m.group(0)}" if m else ""
+
+
+# Sitemap generators may wrap a value in CDATA: <loc><![CDATA[https://...]]></loc>.
+_SITEMAP_LOC = re.compile(r"<loc>\s*(?:<!\[CDATA\[\s*)?([^<\s]+?)\s*(?:\]\]>\s*)?</loc>")
+_SITEMAP_MOD = re.compile(r"<lastmod>\s*(?:<!\[CDATA\[\s*)?([^<\s]+?)\s*(?:\]\]>\s*)?</lastmod>")
+
+
 def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     """Read a sitemap (or sitemap index), keep URLs matching loc_pattern whose lastmod falls in
     the window, then fetch each page for its title, description, and any deadline text.
-    Works for many JavaScript-heavy sites, because sitemaps are plain XML."""
+    Works for many JavaScript-heavy sites, because sitemaps are plain XML.
+    A sitemap that was fetched but holds no readable address, or fewer than min_matches matching
+    ones, is handed to the agent, because the site may have changed. min_matches is 1 by default. It
+    is 0 with newest_sitemaps, which reads only part of the sitemap. For a loc_pattern that lists
+    fixed pages, set it to their number, so one page that moves is noticed.
+    With a state file each address is reported once. report_updates = true reports it again when its
+    lastmod changes (see _is_news)."""
     url = ch["url"]
     if not _allowed(url, ch, prof, ctx):
         return []
     pat = re.compile(ch.get("loc_pattern", "."), re.I)
     cutoff = _today() - dt.timedelta(days=ctx["since_days"])
     entries: list[tuple[str, str]] = []
-    todo, n_maps = [url], 0
+    todo, n_maps, n_locs = [url], 0, 0
+    fetch_failed, no_child, missed, unread = False, "", [], []
     while todo and n_maps < int(ch.get("max_sitemaps", 10)):
         u = todo.pop(0)
         n_maps += 1
@@ -980,27 +1001,49 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             raw = _request(u).decode("utf-8", "replace")
         except Exception as e:  # noqa: BLE001
             ctx["log"].append(f"{ch['id']}: sitemap {u} failed: {e}")
+            fetch_failed = True
             continue
         if "<sitemapindex" in raw:
             sp = re.compile(ch.get("sitemap_pattern", "."), re.I)
-            kids = [x for x in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", raw) if sp.search(x)]
+            children = _SITEMAP_LOC.findall(raw)
+            kids = [x for x in children if sp.search(x)]
+            if children and not kids:
+                no_child = f"none of the {len(children)} child sitemaps matches sitemap_pattern"
             if ch.get("newest_sitemaps"):
                 # Date-named children (sitemap-202610.xml) sort by name, newest last.
                 kids = sorted(kids)[-int(ch["newest_sitemaps"]):]
             todo += kids
             continue
         for block in re.findall(r"<url>(.*?)</url>", raw, re.S):
-            loc = re.search(r"<loc>\s*([^<\s]+)\s*</loc>", block)
-            mod = re.search(r"<lastmod>\s*([^<\s]+)\s*</lastmod>", block)
+            loc = _SITEMAP_LOC.search(block)
+            mod = _SITEMAP_MOD.search(block)
+            n_locs += bool(loc)
             if loc and pat.search(loc.group(1)):
                 entries.append((loc.group(1), mod.group(1) if mod else ""))
-    recent = [(u, m) for u, m in entries if not m or (_parse_date(m) or _today()) >= cutoff]
+    newest: dict[str, str] = {}
+    for u, m in entries:  # one entry for each address
+        newest[u] = max(m, newest.get(u, ""))
+    recent = [(u, m) for u, m in newest.items() if not m or (_parse_date(m) or _today()) >= cutoff]
     recent.sort(key=lambda x: x[1], reverse=True)
+    tracked = bool(ch.get("report_updates"))
+
+    def handled(u: str, m: str) -> bool:
+        return ctx.get("stateful", False) and not _is_news({"uid": f"web:{u}", "modified": m if tracked else ""}, ctx["state"])
+    if tracked and ctx.get("stateful"):
+        # A reported page edited before the window is news too, for example an edit from before
+        # report_updates was turned on.
+        inside = {u for u, _ in recent}
+        recent += [(u, m) for u, m in newest.items()
+                   if u not in inside and f"web:{u}" in ctx["state"]["seen"] and not handled(u, m)]
+        recent.sort(key=lambda x: x[1], reverse=True)
+    recent.sort(key=lambda x: handled(*x))  # pages with news first, so max_pages does not cut them
     out = []
     for loc, mod in recent[: int(ch.get("max_pages", 25))]:
-        title, desc, body = loc.rstrip("/").rsplit("/", 1)[-1], "", ""
+        title, desc, body, again = loc.rstrip("/").rsplit("/", 1)[-1], "", "", False
         try:
             page = _request(loc).decode("utf-8", "replace")
+            if len(page) < 2000 and re.search(r"<meta[^>]+http-equiv=[\"']?refresh", page, re.I):
+                raise ValueError("it only redirects")
             t = re.search(r"<title>(.*?)</title>", page, re.S | re.I)
             if t:
                 title = _clean(t.group(1))
@@ -1012,14 +1055,62 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             body = _clean(re.sub(r"(?is)<(script|style|nav|header|footer)\b.*?</\1>", " ", page))
         except Exception as e:  # noqa: BLE001
             ctx["log"].append(f"{ch['id']}: page {loc} failed: {e}")
+            if not handled(loc, mod):
+                unread.append(loc)
+                # An address that is gone, blocked or a bare redirect gives the same answer next
+                # time. Any other error may pass, so the page is kept for up to two more runs.
+                tries = ctx.get("state", {}).get("page_tries", {}).get(loc, 0) + 1
+                again = (not isinstance(e, (BlockedError, NetworkRefusedError, ValueError)) and tries < 3
+                         and getattr(e, "code", 500) in (429, *range(500, 600)))
+            if again:
+                ctx.setdefault("page_tries", {})[loc] = tries
+                _partly_failed(ctx, ch)
+        ctx.setdefault("page_tries", {}).setdefault(loc, 0)  # read, or given up
+        close = _page_deadline(body, ch)
+        if ch.get("deadline_regex") and not close and _upcoming_deadlines(body):
+            missed.append(loc)
         slug = loc.rstrip("/").rsplit("/", 1)[-1]
         out.append(_rec(source=ch["id"], channel=ch["id"], uid=f"web:{loc}", id=loc, title=title,
                         number=slug.upper() if ch.get("number_from_slug") else "",
                         agency=ch.get("agency", ""), agency_code=ch.get("agency_code", ""),
-                        doc_type="page added or updated", posted=mod[:10], close=_deadline_text(body),
+                        doc_type="page added or updated", posted=mod[:10], close=close,
                         url=loc, text=(desc + " " + body)[:1500], evidence="page"))
+        out[-1]["due"], out[-1]["dates"] = _due_dates(close if ch.get("deadline_regex") else body)
+        if mod and tracked:
+            out[-1]["modified"] = mod
+        if again:
+            out[-1]["unread"] = True  # not recorded as seen, so the next run reports it properly
         time.sleep(float(ch.get("page_delay", 0.5)))
-    ctx["log"].append(f"{ch['id']}: {len(entries)} matching sitemap URLs, {len(recent)} modified in window, {len(out)} fetched")
+    ctx["log"].append(f"{ch['id']}: {len(newest)} matching sitemap URLs, {len(recent)} modified in window, {len(out)} fetched")
+    if missed:
+        _hand_off(ctx, ch, f"deadline_regex found no date, but upcoming dates are shown on {', '.join(missed[:5])}")
+    skipped = [u for u, m in recent[len(out):] if not handled(u, m)]
+    if skipped and ctx.get("stateful"):
+        ctx["log"].append(f"{ch['id']}: {len(skipped)} new or edited pages wait for the next run (max_pages)")
+        _partly_failed(ctx, ch)
+    elif skipped:
+        _hand_off(ctx, ch, f"{len(skipped)} new or edited pages were left out by max_pages: {', '.join(skipped[:5])}")
+    if unread:
+        _hand_off(ctx, ch, f"{len(unread)} new or edited pages could not be fetched: {', '.join(unread[:5])}")
+    need = int(ch.get("min_matches", 0 if ch.get("newest_sitemaps") else 1))
+    matched = list(newest)
+    why = ""
+    if fetch_failed and not out:
+        pass  # logged above, and counted as a failed channel
+    elif fetch_failed:
+        _partly_failed(ctx, ch)
+        why = f"a child sitemap could not be read, so pages beyond the {len(matched)} matching ones may be missing (see the log)"
+    elif not n_locs:
+        why = no_child or "no address could be read from it, so its format may have changed"
+    elif len(matched) < need:
+        cause = (f"{len(todo)} child sitemaps were left unread by max_sitemaps" if todo
+                 else "the site may have moved its pages")
+        why = (f"only {len(matched)} of its {n_locs} addresses match loc_pattern, and at least {need} should: {cause}"
+               + (f". Matched: {', '.join(matched[:5])}" if matched else ""))
+    elif todo:
+        why = f"{len(todo)} child sitemaps were left unread by max_sitemaps"
+    if why:
+        _hand_off(ctx, ch, f"the sitemap was fetched but {why}")
     return out
 
 
@@ -2239,6 +2330,10 @@ def cmd_scan(prof: dict, args) -> int:
             days = max(args.since_days, EVERY.get(by_id[cid].get("frequency"), 0))  # so that it stays due
             start = (_today() - dt.timedelta(days=days)).isoformat()
             state["last_run"][cid] = min(start, state["last_run"].get(cid, start))
+        # Pages of channels that this run did not read, as with a split profile, keep their count.
+        tries = {**state.pop("page_tries", {}), **ctx.get("page_tries", {})}
+        if any(tries.values()):
+            state["page_tries"] = {u: n for u, n in tries.items() if n}
         for cid in set(ran_ok) - set(partial):
             state.setdefault("last_run", {})[cid] = today
             state.get("failures", {}).pop(cid, None)
