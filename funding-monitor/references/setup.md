@@ -4,7 +4,7 @@ Goal: produce a confirmed `profile.toml` for this user, show them the monitoring
 
 ## 0. Look for an existing profile
 
-Check, in order: a `profile.toml` the user uploaded, `$FUNDING_MONITOR_PROFILE`, `~/.config/funding-monitor/profile.toml` (when you have file access to the user's machine), `./profile.toml` in the current folder, `config/profile.toml` inside the installed skill, and the user's memory for a saved funding-monitor summary. If one exists, run `python3 <skill-dir>/scripts/scan.py --profile <path> plan`, show it, and ask whether to keep it, update it, or start over. Paths follow "Paths used in commands" in SKILL.md.
+Check, in order: a `profile.toml` the user uploaded, `$FUNDING_MONITOR_PROFILE`, `~/.config/funding-monitor/profile.toml` (when you have file access to the user's machine), `./profile.toml` in the current folder, `config/profile.toml` inside the installed skill, and the user's memory for a saved funding-monitor summary. If one exists, run `python3 <skill-dir>/scripts/scan.py --profile <path> plan`, show it, and ask whether to keep it, update it, or start over. When you keep or update it, also compare its channels with the blocks of the same `id` in `config/profile.template.toml` and in the institution's file, because a saved profile keeps old addresses and settings after the skill is updated. Propose the differences that matter, and keep the user's own choices, such as `enabled` and `senders`. Paths follow "Paths used in commands" in SKILL.md.
 
 ## 1. Draft the research profile from memory
 
@@ -28,6 +28,8 @@ From the evidence, draft:
 Present the draft compactly, grouped by tier, and say where each group came from ("from your memory of the X project", "from your faculty page"). Mark any term you inferred rather than found. Ask the user to add, remove, or move terms. Do not write the file until they confirm. Two short rounds of edits is normal.
 
 Substring matching caveat worth telling the user: short terms match inside longer words. Avoid two-letter terms. Use " ai " with spaces rather than "ai".
+
+Federal agencies are replacing "artificial intelligence" and "AI" with "super intelligence" and "SI" (Executive Order 14434, NIH notice NOT-OD-27-011), and both wordings are in use. When the profile has terms for artificial intelligence, keep them and propose "super intelligence" as a further term and query. " si " is optional, because it also matches silicon and SI units.
 
 ## 2. Choose channels
 

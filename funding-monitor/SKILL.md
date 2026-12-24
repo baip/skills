@@ -165,7 +165,7 @@ Offer to draft that email and leave it unsent.
 
 ## Audit coverage
 
-Run `plan`, then compare against `references/sources.md` and the user's field. Typical gaps: SAM.gov for defense-relevant work, saved-search alerts that include forecasts, NSF division newsletters and other agency lists from `references/email-lists.md`, the institution's limited-submission list, and the foundations that fund the user's field (`references/foundations.md`). When a call reached the user by some other route, find which layer should have caught it and add that channel. Give each gap a one-time action and point to the matching section of `references/api-keys.md` or `references/channels.md`.
+Run `plan`, then compare against `references/sources.md` and the user's field, and compare the profile's channels with the template's (step 0 in `references/setup.md`). Typical gaps: SAM.gov for defense-relevant work, saved-search alerts that include forecasts, NSF division newsletters and other agency lists from `references/email-lists.md`, the institution's limited-submission list, and the foundations that fund the user's field (`references/foundations.md`). When a call reached the user by some other route, find which layer should have caught it and add that channel. Give each gap a one-time action and point to the matching section of `references/api-keys.md` or `references/channels.md`.
 
 ## Scheduling
 
