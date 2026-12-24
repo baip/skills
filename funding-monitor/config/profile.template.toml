@@ -70,7 +70,7 @@ possible_min_score = 3
 #     which checks the page with its own browser tool (Scan step 4 in SKILL.md).
 #   page, and browser with no row_selector, row_regex or link_pattern -> watched for changes; give
 #     each a covers text, which is what the agent judges the page against
-#   email, alert   -> read by Claude during the email sweep (list the sender addresses)
+#   email, alert   -> read by the agent during the email sweep (list the sender addresses)
 #   manual         -> no automation possible; listed in the plan as a reminder
 # signup: optional link where the user subscribes (email channels). See references/email-lists.md.
 # frequency: "each scan" | "daily" | "weekly" | "biweekly" | "monthly" (with --state, a channel is
