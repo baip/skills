@@ -427,7 +427,7 @@ def _json(url, data=None, headers=None):
 def _clean(s: str | None) -> str:
     if not s:
         return ""
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(s))).strip()
+    return re.sub(r"\s+", " ", re.sub(r"<[a-zA-Z/!?][^>]*>", " ", html.unescape(s))).strip()
 
 
 def _parse_date(s: str | None) -> dt.date | None:
@@ -849,10 +849,10 @@ def _robots_ok(url: str, log: list, cid: str, attempts: int = 1) -> bool:
 
 def _deadline_text(s: str) -> str:
     """Pull 'Deadline: ...' style text that listing pages often print after each link."""
-    m = re.search(r"(?:Funder\s+)?(?:Deadline|Due(?: date)?|Applications? due)s?:?\s*(.{4,80}?)(?=\s+(?:Amount|Focus|Award|Eligib|Sponsor|Funder)\b|$)", s, re.I)
-    if m:
-        return m.group(0).strip()
-    m = re.search(r"(?:Deadline|Due date|Closing date|Proposals? due|accepted until|due no later than)s?:?\s*((?:[A-Z][a-z]{2,8}\.? \d{1,2}, \d{4})|\d{1,2}/\d{1,2}/\d{4}|Rolling)", s, re.I)
+    for m in re.finditer(r"\b(?:Funder\s+)?(?:Deadline|Due(?! to\b)(?: date)?|Applications? due)s?\b:?\s*(.{4,80}?)(?=\s+(?:Amount|Focus|Award|Eligib|Sponsor|Funder)\b|$)", s, re.I):
+        if re.search(r"\d|rolling|open|ongoing|any ?time|continuous|varies|TB[AD]|none", m.group(1), re.I):
+            return m.group(0).strip()
+    m = re.search(r"\b(?:Deadline|Due date|Clos(?:e|ing) date|Proposals? due|accepted until|due no later than)s?:?\s*(?:[a-z]{3,6}day,?\s+)?((?:[A-Z][a-z]{2,8}\.? \d{1,2}, \d{4})|\d{1,2} [A-Z][a-z]{2,8}\.? \d{4}|\d{1,2}/\d{1,2}/\d{4}|Rolling)", s, re.I)
     if m:
         return f"Deadline: {m.group(1)}"
     # Program calendars print the date first: "NOVEMBER 9, 2026 (11 p.m. AZ time) LOI Due".
@@ -860,6 +860,22 @@ def _deadline_text(s: str) -> str:
                        r"\s+((?:LOI|Letters? of Intent|Pre-?proposals?|Preliminary Proposals?|Full Proposals?|Final Applications?"
                        r"|Applications?|Proposals?|Nominations?|White Papers?)\s+Due)\b", s, re.I)
     return "; ".join(f"{label}: {date}" for date, label in found[:4])
+
+
+def _close_text(s: str, found: str = "") -> str:
+    """The deadline to show for a page or listing text: the usual forms, unless they give only dates that
+    have passed, and up to two other upcoming dates near deadline words, with their context."""
+    found = found or _deadline_text(s)
+    shown = _all_dates(found)
+    more = []
+    for near in _upcoming_deadlines(s):
+        new = {d for d in _all_dates(near) if d >= _today()} - shown
+        if new and len(more) < 2:
+            more.append(near)
+            shown |= new
+    if more and _all_dates(found) and max(_all_dates(found)) < _today():
+        found = ""
+    return "; ".join([found] * bool(found) + [f"near deadline words: {m}" for m in more])
 
 
 def h_web(ch: dict, prof: dict, ctx: dict) -> list[dict]:
@@ -981,24 +997,30 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
 
 
 _MONTH_DATE = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
-_NUM_DATE = r"\b\d{1,2}/\d{1,2}/\d{4}\b|\b\d{4}-\d{2}-\d{2}\b"
-_ANY_DATE = re.compile(f"{_MONTH_DATE}|{_NUM_DATE}", re.I)
+_NUM_DATE = r"\b\d{1,2}/\d{1,2}/\d{4}\b|\b\d{4}-\d{2}-\d{2}(?!\d)"
+_ANY_DATE = re.compile(f"{_MONTH_DATE}|{_NUM_DATE}", re.I)  # page snapshots depend on it, so new forms go in _DATE
+_DATE = re.compile(r"\b\d{1,2}(?:st|nd|rd|th)?\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?,?\s+\d{4}\b|" + _ANY_DATE.pattern, re.I)
 _DUE_WORDS = re.compile(r"due|deadline|close[sd]?|ends?\b|submi|nominat|applica|letter of intent|\bLOI\b|proposal", re.I)
 
 
 def _parse_any_date(s: str) -> dt.date | None:
-    """Month-name dates in their loose page forms ("Sept. 3 2027", "March 15th, 2027") and
-    numeric ones (07/01/2027, 2027-07-01)."""
+    """Month-name dates in their loose page forms ("Sept. 3 2027", "March 15th, 2027", "15 March 2027")
+    and numeric ones (07/01/2027, 2027-07-01)."""
     s = re.sub(r"(\d)(st|nd|rd|th)\b", r"\1", s.strip())
+    s = re.sub(r"^(\d{1,2})\s+([A-Za-z]+\.?),?\s+(\d{4})$", r"\2 \1, \3", s)
     s = re.sub(r"^([A-Za-z]{3})[a-z]*\.?", lambda m: m.group(1), s)  # "Sept." -> "Sep"
     s = re.sub(r"(\d{1,2}),?\s+(\d{4})$", r"\1, \2", s)
     return _parse_date(s)
 
 
+def _all_dates(s: str) -> set[dt.date]:
+    return {d for d in (_parse_any_date(m.group(0)) for m in _DATE.finditer(s)) if d}
+
+
 def _upcoming_deadlines(text: str, limit: int = 4) -> list[str]:
     """Dates that have not passed and sit near deadline words, with a little context."""
     out = []
-    for m in _ANY_DATE.finditer(text):
+    for m in _DATE.finditer(text):
         d = _parse_any_date(m.group(0))
         if not d or d < _today():
             continue
@@ -1008,6 +1030,18 @@ def _upcoming_deadlines(text: str, limit: int = 4) -> list[str]:
         if len(out) >= limit:
             break
     return out
+
+
+def _due_dates(text: str) -> tuple[list[str], list[str]]:
+    """ISO dates after today: those near deadline words, and all of them."""
+    due, every = set(), set()
+    for m in _DATE.finditer(text):
+        d = _parse_any_date(m.group(0))
+        if d and d > _today():
+            every.add(d.isoformat())
+            if _DUE_WORDS.search(text[max(0, m.start() - 90): m.end() + 60]):
+                due.add(d.isoformat())
+    return sorted(due), sorted(every)
 
 
 # ------------------------------------------------------------------ page watch
@@ -1033,6 +1067,21 @@ def _deadline_dates(text: str) -> list[str]:
             if d:
                 out.add(d.isoformat())
     return sorted(out)
+
+
+_LOOSE_DATE = re.compile(r"\b(?:\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?"
+                         r"(?:\s+\d{1,2}(?:st|nd|rd|th)?\b)?(?:,?\s+\d{4})?|\b(?:0?[1-9]|1[0-2])/(?:[12]\d|3[01]|0?[1-9])\b", re.I)
+_OPEN_WORDS = re.compile(r"\bopen(?:s|ing)?\b", re.I)
+
+
+def _loose_dates(before: str, line: str) -> list[str]:
+    """Dates as written on a line with deadline or opening words on it or in the heading before it, in the
+    forms that _deadline_dates does not read: without a year ("February 15"), day first ("15 January
+    2027"), or an opening date. A "Last updated" date does not count."""
+    if not any(rx.search(s) for rx in (_DUE_WORDS, _OPEN_WORDS) for s in (before if len(before) < 80 else "", line)):
+        return []
+    return [" ".join(m.group(0).lower().split()) for m in _LOOSE_DATE.finditer(line)
+            if re.search(r"\d", m.group(0)) and not re.search(r"\bupdated:?(?:\s+on)?\s*$", line[:m.start()], re.I)]
 
 
 def _dates_in(line: str) -> set[str]:
@@ -1111,7 +1160,7 @@ def _watch_text(ch: dict, ctx: dict, title: str, lines: list[str], url: str, how
     _set_outcome(ctx, ch, "ok")
     flat = " ".join(lines)
     upcoming = _upcoming_deadlines(flat)
-    close = _deadline_text(flat) or "; ".join(upcoming[:2])
+    close = _close_text(flat)
     base = dict(source=cid, channel=cid, id=url, title=title, agency=ch.get("agency", ""),
                 agency_code=ch.get("agency_code", ""), posted="", close=close, url=url, evidence="page",
                 watch=True, uid=f"page:{cid}:{_today().isoformat()}")
@@ -1126,7 +1175,9 @@ def _watch_text(ch: dict, ctx: dict, title: str, lines: list[str], url: str, how
     norm_hashes = [hashlib.sha256(_normalize_line(ln).encode()).hexdigest()[:10] for ln in lines]
     fp = hashlib.sha256(("\n".join(norm_hashes) + "|" + ",".join(dates)).encode()).hexdigest()[:16]
     prev = ctx.get("state", {}).get("pages", {}).get(cid)
-    snap = {"v": PAGE_SCHEME, "how": how, "fp": fp, "lines": sorted(set(norm_hashes)), "dates": dates,
+    line_dates = [_loose_dates(before, ln) for before, ln in zip([""] + lines, lines)]
+    loose = sorted({d for ds in line_dates for d in ds})
+    snap = {"v": PAGE_SCHEME, "how": how, "fp": fp, "lines": sorted(set(norm_hashes)), "dates": dates, "loose": loose,
             "seen": _today().isoformat(), "changed_streak": 0, "thin_streak": 0}
     ctx.setdefault("pages", {})[cid] = snap
     if not prev or not prev.get("fp"):
@@ -1136,12 +1187,14 @@ def _watch_text(ch: dict, ctx: dict, title: str, lines: list[str], url: str, how
         ctx["log"].append(f"{cid}: new baseline (the comparison method or handler changed since "
                           f"{prev.get('seen', 'the last run')}), not reported as a change")
         return []
-    if prev["fp"] == fp:
+    new_loose = set(loose) - set(prev.get("loose", loose))  # an older snapshot has no "loose"
+    if prev["fp"] == fp and not new_loose:
         ctx["log"].append(f"{cid}: page unchanged since {prev.get('seen', 'the last run')}")
         return []
     old = set(prev.get("lines", []))
     new_dates = set(dates) - set(prev.get("dates", []))
-    quoted = [ln for ln, h in zip(lines, norm_hashes) if h not in old or (_dates_in(ln) & new_dates)]
+    quoted = [ln for ln, h, ds in zip(lines, norm_hashes, line_dates)
+              if h not in old or (_dates_in(ln) & new_dates) or new_loose & set(ds)]
     removed = len(old - set(norm_hashes))
     snap["changed_streak"] = int(prev.get("changed_streak", 0)) + 1
     status = "page changed" + (" (changes on most runs)" if snap["changed_streak"] >= 3 else "")

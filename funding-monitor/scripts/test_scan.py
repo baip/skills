@@ -409,6 +409,11 @@ class Robustness(Base):
         self.assertEqual(items[0]["bucket"], "low")
         self.assertIn("min_bucket 'Possible' is not one of", " ".join(summary["log"]))
 
+    def test_deadline_text_needs_a_date_or_a_word_for_one(self):
+        for text, expected in (("Read the deadline policy in the Award guide. Deadline: March 5, 2027", "Deadline: March 5, 2027"),
+                               ("Deadline: Rolling Award: $5", "Deadline: Rolling"), ("The deadline policy in the Award guide", "")):
+            self.assertEqual(scan._deadline_text(text), expected)
+
     def test_sam_errors(self):
         """A quota answer makes the channel partly failed and shows the server's words. HTTP 404 is
         SAM.gov's answer for no data, so it does not."""
@@ -657,6 +662,56 @@ class ShownAgain(Base):
         self.run_scan(prof)
         PAGES["/feed"] = (200, self.ITEM.format("Open", "Tue, 01 Dec 2026 10:00:00 GMT"))
         self.assertEqual([len(self.run_scan(prof, days=60, all_channels=a)[2]) for a in (False, True)], [0, 1])
+
+class Deadlines(Base):
+    def test_close_text(self):
+        for text, expected in (
+                ("Purdue University 2027 award winners", ""),
+                ("Deadline: 15 January 2027 for all. " + "x " * 60, "Deadline: 15 January 2027"),
+                ("Call closes 24 June 2027 " + "x " * 60, "near deadline words: Call closes 24 June 2027"),
+                ("Slowed due to the 2026 Award backlog. Letters are due by February 1, 2027. " + "x " * 60, "near deadline words: Slowed"),
+                ("Full Proposal Deadline: March 1, 2027. " + "x " * 60 + "A required letter of intent is due January 15, 2027 " + "x " * 60,
+                 "Deadline: March 1, 2027; near deadline words: "),
+                ("Close Date: Thursday, April 1, 2027 Contact", "Deadline: April 1, 2027"),
+                ("Deadline: March 1, 2026. Letters of intent due February 1, 2027",
+                 "Deadline: March 1, 2026. Letters of intent due February 1, 2027"),
+                ("Deadline: March 1, 2026. " + "x " * 60 + "Letters of intent are due by February 1, 2027 at noon", "February 1, 2027"),
+                ("Deadline: March 1, 2026. " + "x " * 60 + "The next letters are due by February 1, 2027 at noon " + "x " * 60,
+                 "February 1, 2027"),
+                ("Deadline: March 1, 2026. " + "x " * 60, "Deadline: March 1, 2026")):
+            self.assertIn(expected, scan._close_text(text))
+            self.assertEqual(bool(expected), bool(scan._close_text(text)), text)
+
+    def test_timestamps_count_as_dates(self):
+        self.assertTrue(scan._ANY_DATE.search("2027-02-01T17:00:00-05:00"))
+
+    def test_page_watch_sees_deadlines_in_other_forms(self):
+        for old, new, changed in (("Deadline: February 15", "Deadline: February 22", True),
+                                  ("Applications due 15 January 2027", "Applications due 12 January 2027", True),
+                                  ("The call opens March 1, 2027", "The call opens January 20, 2027", True),
+                                  ("Application deadline</p><p>February 15", "Application deadline</p><p>February 22", True),
+                                  ("Updated deadline: February 15", "Updated deadline: February 22", True),
+                                  ("Proposals due 2/15", "Proposals due 2/22", True),
+                                  ("Open calls. Last updated January 3", "Open calls. Last updated January 9", False),
+                                  ("Seminar on February 15", "Seminar on February 22", False)):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            prof = profile(channel("p", "/p"))
+            for i, text in enumerate((old, new)):
+                PAGES["/p"] = (200, page("Prog", f"<p>{FILLER}</p><p>{text}</p>"))
+                items = self.run_scan(prof)[2]
+            self.assertEqual([r["doc_type"] for r in items], ["page changed"] if changed else [], new)
+            if changed:
+                self.assertIn(f"New or changed text: {new.split('<p>')[-1]} ", items[0]["text"])
+
+    def test_older_page_snapshot_gives_no_false_change(self):
+        PAGES["/p"] = (200, page("Prog", FILLER + "<p>Deadline: February 15</p>"))
+        prof = profile(channel("p", "/p"))
+        self.run_scan(prof)
+        st = self.state()
+        del st["pages"]["p"]["loose"]
+        (self.dir / "state.json").write_text(json.dumps(st))
+        self.assertEqual(self.run_scan(prof)[2], [])
+        self.assertEqual(self.state()["pages"]["p"]["loose"], ["february 15"])
 
 class PlanAndCheck(Base):
     def test_check_reports_text_not_state(self):
