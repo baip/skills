@@ -36,8 +36,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime as dt
 import email.utils
+import errno
 import hashlib
 import html
 import http.client
@@ -123,7 +125,7 @@ def find_profile(explicit: Path | None) -> Path:
 
 
 def load_profile(path: Path) -> dict:
-    prof = tomllib.loads(path.read_text())
+    prof = tomllib.loads(path.read_text(encoding="utf-8"))
     prof.setdefault("channel", [])
     return prof
 
@@ -135,7 +137,7 @@ def _read_dotenv() -> dict:
     f = USER_DIR / ".env"
     out = {}
     if f.exists():
-        for line in f.read_text().splitlines():
+        for line in f.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
@@ -158,7 +160,7 @@ def resolve_secret(name: str) -> tuple[str | None, str]:
     for path, label in candidates:
         try:
             if path.is_file():
-                val = path.read_text().strip()
+                val = path.read_text(encoding="utf-8").strip()
                 if val:
                     return val, label
         except OSError:
@@ -175,7 +177,7 @@ def get_secret(name: str) -> str | None:
 
 def load_credential_specs() -> list[dict]:
     if CREDENTIALS_FILE.exists():
-        return tomllib.loads(CREDENTIALS_FILE.read_text()).get("credential", [])
+        return tomllib.loads(CREDENTIALS_FILE.read_text(encoding="utf-8")).get("credential", [])
     return []
 
 
@@ -1023,9 +1025,9 @@ def _write_snapshot(ctx: dict, cid: str, text: str) -> Path | None:
     if not folder:
         return None
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / PAGES_MARKER).write_text("Page texts written by funding-monitor's scan.py for the agent to read.\n")
+    (folder / PAGES_MARKER).write_text("Page texts written by funding-monitor's scan.py for the agent to read.\n", encoding="utf-8")
     path = folder / f"{re.sub(r'[^A-Za-z0-9._-]', '_', cid)}.txt"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     return path
 
 
@@ -1563,7 +1565,15 @@ def probe_blocked(ch: dict) -> str:
 # ------------------------------------------------------------------ scan
 def load_state(p: Path | None) -> dict:
     if p and p.exists():
-        state = json.loads(p.read_text())
+        try:
+            state = json.loads(p.read_text(encoding="utf-8"))
+        except ValueError as e:
+            sys.exit(f"The state file {p} is not readable JSON ({e}). Restore a copy of it, or move it away to "
+                     "start over, which reports everything in the window again.")
+        if not isinstance(state, dict):
+            sys.exit(f"The state file {p} does not hold a scan state.")
+        state.setdefault("seen", {})
+        state.setdefault("last_run", {})
         state.pop("page_fingerprints", None)  # an older page-change record, replaced by "pages"
         return state
     return {"seen": {}, "last_run": {}}
@@ -1731,9 +1741,20 @@ def _prepare_pages_dir(out_dir: Path, stamp: str) -> Path:
     return folder
 
 
+def _run_stamp(out_dir: Path) -> str:
+    """Today's date for the output names, with -2, -3 and so on when a scan already wrote today. Its
+    items are marked as seen, so they would be lost if a second scan replaced its files."""
+    base = stamp = _today().isoformat()
+    n = 1
+    while any((out_dir / f"funding-scan-{stamp}.{ext}").exists() for ext in ("md", "json")):
+        n += 1
+        stamp = f"{base}-{n}"
+    return stamp
+
+
 def _prune_pages_dirs(out_dir: Path, stamp: str) -> None:
     for folder in out_dir.glob("funding-scan-*-pages"):
-        if folder.name != f"funding-scan-{stamp}-pages" and (folder / PAGES_MARKER).exists():
+        if not folder.name.startswith(f"funding-scan-{stamp[:10]}") and (folder / PAGES_MARKER).exists():
             for f in folder.iterdir():
                 if f.is_file() and (f.suffix == ".txt" or f.name == PAGES_MARKER):
                     f.unlink()
@@ -1745,13 +1766,16 @@ def _prune_pages_dirs(out_dir: Path, stamp: str) -> None:
 
 def cmd_scan(prof: dict, args) -> int:
     ctx = {"since_days": args.since_days, "log": [], "profile": str(args.profile_path)}
+    # Resolved before the scan: on a network drive the working folder can no longer be looked up minutes later.
+    out_dir, target = args.out_dir.resolve(), args.state.resolve() if args.state else None
     state = load_state(args.state)
     ctx["state"], ctx["stateful"] = state, bool(args.state)
     items, manual = [], []
     failed, blocked, refused, thin = [], [], [], []
     ran_ok, challenge_runs = [], {}  # applied to state once the run knows the network was up
     today = _today().isoformat()
-    ctx["pages_dir"] = _prepare_pages_dir(args.out_dir, today)
+    stamp = _run_stamp(out_dir)
+    ctx["pages_dir"] = _prepare_pages_dir(out_dir, stamp)
     for ch in prof["channel"]:
         if not ch.get("enabled", True):
             continue
@@ -1902,17 +1926,28 @@ def cmd_scan(prof: dict, args) -> int:
     if network_down:
         print(f"WARNING: {NETWORK_HINT}", file=sys.stderr)
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = _today().isoformat()
-    (args.out_dir / f"funding-scan-{stamp}.md").write_text(render(items, ctx, prof, args, manual))
-    (args.out_dir / f"funding-scan-{stamp}.json").write_text(json.dumps(items, indent=1, default=str))
-    _prune_pages_dirs(args.out_dir, stamp)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"funding-scan-{stamp}.md").write_text(render(items, ctx, prof, args, manual), encoding="utf-8")
+    (out_dir / f"funding-scan-{stamp}.json").write_text(json.dumps(items, indent=1, default=str), encoding="utf-8")
+    _prune_pages_dirs(out_dir, stamp)
     # State is saved after the outputs, so a state path the sandbox cannot write still leaves a digest.
     state_saved = None
     if args.state:
         try:
-            args.state.parent.mkdir(parents=True, exist_ok=True)
-            args.state.write_text(json.dumps(state, indent=1))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Written beside the file and moved into place, so an interrupted run cannot leave half a file.
+            text = json.dumps(state, indent=1)
+            tmp = target.with_name(target.name + ".tmp")
+            try:
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, target)
+            except OSError as e:  # a file that can be written but not replaced, such as a single mounted file
+                whole = tmp.exists() and tmp.stat().st_size == len(text.encode("utf-8"))
+                if not whole and not isinstance(e, PermissionError) and e.errno != errno.EROFS:
+                    raise  # writing itself fails, as on a full disk, and would also cut the good file short
+                target.write_text(text, encoding="utf-8")
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
             state_saved = True
         except OSError as e:
             state_saved = False

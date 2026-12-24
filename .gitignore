@@ -15,7 +15,10 @@ funding-monitor-scan-*.json
 funding-scan-*.json
 funding-scan-*.md
 funding-scan-*-pages/
+funding-digest-*.md
+funding-note-*.md
 state.json
+state.json.tmp
 .env
 *.env
 secrets.toml

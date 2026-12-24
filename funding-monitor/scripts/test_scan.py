@@ -339,6 +339,78 @@ FEED = ("<rss><channel><item><title>{title}</title><link>{link}</link><pubDate>F
 
 
 class Robustness(Base):
+    def test_second_scan_of_a_day_keeps_the_first_digest(self):
+        PAGES["/good"] = (200, FEED.format(title="Materials research call", link="http://x/1"))
+        prof = profile(channel("good", "/good", handler="rss"))
+        names = [self.run_scan(prof)[1]["files"][0] for _ in range(3)]
+        self.assertEqual(names, [f"funding-scan-{TODAY}{n}.md" for n in ("", "-2", "-3")])
+        self.assertIn("Materials research call", (self.dir / "out" / names[0]).read_text(encoding="utf-8"))
+
+    def test_state_is_saved_when_the_working_folder_is_lost_during_the_scan(self):
+        PAGES["/f"] = (200, FEED.format(title="Materials", link="http://x/1"))
+        args = argparse.Namespace(state=Path("state.json"), since_days=8, details=False, detail_limit=0, include_seen=False,
+                                  all_channels=False, out_dir=Path("out"), profile_path=Path("p"))
+        here, handler = os.getcwd(), scan.HANDLERS["rss"]
+
+        def lost(*a):
+            os.chdir(here)
+            return handler(*a)
+        os.chdir(self.dir)
+        try:
+            with mock.patch.dict(scan.HANDLERS, rss=lost), contextlib.redirect_stdout(io.StringIO()) as out:
+                scan.cmd_scan(profile(channel("f", "/f", handler="rss")), args)
+        finally:
+            os.chdir(here)
+        self.assertTrue(json.loads(out.getvalue())["state_saved"])
+        self.assertEqual((len(self.state()["seen"]), len(list((self.dir / "out").glob("*.json")))), (1, 1))
+
+    def test_state_without_its_tables(self):
+        PAGES["/p"] = (200, page("Prog", FILLER))
+        prof = profile(channel("p", "/p"))
+        (self.dir / "state.json").write_text("{}")
+        self.assertEqual(self.run_scan(prof)[0], 0)
+        (self.dir / "state.json").write_text("[]")
+        with self.assertRaises(SystemExit):
+            self.run_scan(prof)
+
+    def test_state_is_replaced_whole_and_a_broken_one_is_named(self):
+        PAGES["/p"] = (200, page("Prog", FILLER))
+        prof = profile(channel("p", "/p"))
+        self.run_scan(prof)
+        self.assertEqual(sorted(f.name for f in self.dir.iterdir()), ["out", "state.json"])
+        whole = (self.dir / "state.json").read_text()
+        (self.dir / "state.json").write_text(whole[:50])
+        with self.assertRaises(SystemExit) as c:
+            self.run_scan(prof)
+        self.assertIn("state.json is not readable JSON", str(c.exception))
+
+    def test_state_file_that_cannot_be_replaced_is_written_in_place(self):
+        PAGES["/p"] = (200, page("Prog", FILLER))
+        prof, write = profile(channel("p", "/p")), Path.write_text
+
+        def refuse(code, names, cut=0):
+            def f(path, text, *a, **k):
+                if not path.name.startswith("state.json") or not path.name.endswith(names):
+                    return write(path, text, *a, **k)
+                if cut:
+                    write(path, text[:cut], *a, **k)
+                raise OSError(code, "refused")
+            return mock.patch.object(Path, "write_text", f)
+        refused = {c: mock.patch.object(scan.os, "replace", side_effect=OSError(c, "refused")) for c in (errno.EBUSY, errno.EIO)}
+        for code in refused:
+            with refused[code]:
+                self.assertTrue(self.run_scan(prof)[1]["state_saved"])
+            self.assertIn("p", self.state()["last_run"])
+            self.assertFalse((self.dir / "state.json.tmp").exists())
+        # A folder that takes no new file, then writes that fail or break off: the good file stays whole.
+        for code, cut, saved in ((errno.EACCES, 0, True), (errno.EROFS, 0, True), (errno.EIO, 0, False), (errno.EIO, 20, False), (errno.ENOSPC, 20, False)):
+            with refuse(code, ".tmp", cut):
+                self.assertEqual(self.run_scan(prof)[1]["state_saved"], saved)
+            self.assertIn("p", self.state()["last_run"])
+        with refused[errno.EBUSY], refuse(errno.EIO, ".json", 20):
+            self.assertFalse(self.run_scan(prof)[1]["state_saved"])
+        self.assertIn("p", json.loads((self.dir / "state.json.tmp").read_text())["last_run"])  # the whole copy is kept
+
     def test_named_profile_must_exist(self):
         with self.assertRaises(SystemExit) as c:
             scan.find_profile(self.dir / "typo.toml")
@@ -349,6 +421,18 @@ class Robustness(Base):
     def test_check_of_an_unknown_channel_is_an_error(self):
         with self.assertRaises(SystemExit):
             scan.cmd_check(profile(channel("p", "/p")), argparse.Namespace(channel="q", blocked=False))
+
+    def test_files_are_utf8_in_any_locale(self):
+        code = (f"import runpy, sys; sys.argv = ['scan.py', '--profile', {str(self.dir / 'p.toml')!r}, 'scan', '--out-dir', "
+                f"{str(self.dir / 'o')!r}, '--state', {str(self.dir / 's.json')!r}]; runpy.run_path({str(HERE / 'scan.py')!r}, run_name='__main__')")
+        (self.dir / "p.toml").write_text(f'[keywords]\ntier_a = []\n[[channel]]\nid = "p"\nname = "Caf\u00e9"\nhandler = "page"\n'
+                                         f'means = "page"\nurl = "{BASE}/p"\n', encoding="utf-8")
+        PAGES["/p"] = (200, page("Dates \u2013 2027", FILLER + "<p>Deadline: March 5, 2099</p>"))
+        env = dict(os.environ, LC_ALL="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+        run = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-500:])
+        self.assertIn("Dates \u2013 2027", next((self.dir / "o").glob("*.md")).read_text(encoding="utf-8"))
+
 
 class PlanAndCheck(Base):
     def test_check_reports_text_not_state(self):
