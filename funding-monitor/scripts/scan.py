@@ -754,34 +754,55 @@ def h_rss(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             ctx["log"].append(f"{ch['id']}: unparseable feed: {e}")
             return []
     atom = "{http://www.w3.org/2005/Atom}"
+    if root.tag not in ("rss", f"{atom}feed"):  # for example a maintenance page
+        ctx["log"].append(f"{ch['id']}: unparseable feed: the answer is not RSS 2.0 or Atom (it starts with {root.tag[:80]})")
+        return []
     items = root.findall("./channel/item") or root.findall(f"{atom}entry")
     chan_date = (root.findtext("./channel/pubDate") or root.findtext("./channel/lastBuildDate")
                  or root.findtext(f"{atom}updated") or "")
     cutoff = _today() - dt.timedelta(days=ctx["since_days"])
     out, skipped = [], 0
+    dates = []
+
+    def link_of(it):
+        hrefs: dict[str, str] = {}
+        for x in it.findall(f"{atom}link"):
+            hrefs.setdefault(x.get("rel", "alternate"), x.get("href", ""))
+        return (it.findtext("link") or "").strip() or hrefs.get("alternate") or next(iter(hrefs.values()), "")
+    links = {link_of(it) for it in items}
     for it in items:
         title = (it.findtext("title") or it.findtext(f"{atom}title") or "").strip()
-        link = (it.findtext("link") or "").strip()
-        if not link:
-            le = it.find(f"{atom}link")
-            link = le.get("href", "") if le is not None else ""
+        link = link_of(it)
         desc = _clean(it.findtext("description") or it.findtext(f"{atom}summary") or "")
+        body = " ".join(_clean("".join(x.itertext())) for x in it
+                        if x.tag in ("{http://purl.org/rss/1.0/modules/content/}encoded", f"{atom}content"))
+        full = f"{desc} {body}".strip()  # many feeds give a deadline only in the full text
+        due, all_dates = _due_dates(f"{title} {full}")
         pub = it.findtext("pubDate") or it.findtext("{http://purl.org/dc/elements/1.1/}date") or it.findtext(f"{atom}updated") or ""
         pd = _parse_date(pub)
-        if pd and pd < cutoff:
+        dates.append(pd)
+        old = bool(pd) and pd < cutoff
+        uid = f"rss:{link or title}"
+        if link and len(items) > 1 and len(links) == 1:  # every item links to the same general page
+            uid += f" {title}"
+        if old and uid not in ctx.get("seen", ()):
             continue
-        if keep_rx and not keep_rx.search(f"{title} {desc}"):
+        if keep_rx and not keep_rx.search(f"{title} {desc or body}") and not due:
             skipped += 1
             continue
-        num = re.search(r"\b((?:NSF|PD)\s?\d{2}-\d{3,4}|(?:RFA|PAR|PA|NOT|PAS)-[A-Z]{2}-\d{2}-\d{3})\b", f"{title} {desc}")
-        dls = re.findall(r"((?:Full Proposal|Letter of Intent|Preliminary Proposal|Application Due|Deadline)[^:]{0,40}):\s*([A-Z][a-z]+ \d{1,2}, \d{4})", desc)
-        out.append(_rec(source=ch["id"], channel=ch["id"], uid=f"rss:{link or title}", id=link,
+        num = re.search(r"\b((?:NSF|PD)\s?\d{2}-\d{3,4}|(?:RFA|PAR|PA|NOT|PAS)-[A-Z]{2}-\d{2}-\d{3})\b", f"{title} {desc or body}")
+        dls = re.findall(r"((?:Full Proposal|Letter of Intent|Preliminary Proposal|Application Due|Deadline)[^:]{0,40}):\s*([A-Z][a-z]+ \d{1,2}, \d{4})", full)
+        out.append(_rec(source=ch["id"], channel=ch["id"], uid=uid, id=link,
                         number=num.group(1) if num else "", title=title, agency=ch.get("agency", ""),
                         agency_code=ch.get("agency_code", ""), status="posted", doc_type=ch.get("doc_type", "feed item"),
-                        posted=pub.strip(), close="; ".join(f"{k}: {v}" for k, v in dls), url=link,
-                        text=desc[:1500], evidence="feed", feed_date=chan_date.strip()))
+                        posted=pub.strip(), close=_close_text(full, "; ".join(f"{k}: {v}" for k, v in dls)), url=link,
+                        text=full[:1500], evidence="feed", feed_date=chan_date.strip(),
+                        listed=pd.isoformat() if pd else "", **({"old": True} if old else {})))
+        out[-1]["due"], out[-1]["dates"] = due, all_dates
+    if dates and all(dates) and min(dates) >= cutoff:
+        _hand_off(ctx, ch, f"the feed reaches back only to {min(dates)}, so posts from {cutoff} on may be missing: see the site's news or funding pages")
     kept = f", {skipped} in the window did not match item_pattern" if keep_rx else ""
-    ctx["log"].append(f"{ch['id']}: {len(out)} items{kept} (feed updated: {chan_date.strip() or 'not stated'})")
+    ctx["log"].append(f"{ch['id']}: {sum('old' not in r for r in out)} items{kept} (feed updated: {chan_date.strip() or 'not stated'})")
     return out
 
 

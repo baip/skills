@@ -114,7 +114,7 @@ enabled = true
 [[channel]]
 id = "nih-guide-rss"
 name = "NIH Guide funding opportunities feed"
-covers = "NIH funding opportunities and notices"
+covers = "NIH funding opportunities and notices. The feed holds only the last few days, so a weekly scan hands it over: then read the weekly index at https://grants.nih.gov/grants/guide/WeeklyIndexMobile.cfm"
 means = "rss"
 handler = "rss"
 url = "https://grants.nih.gov/grants/guide/newsfeed/fundingopps.xml"
