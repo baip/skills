@@ -5,16 +5,20 @@ with Playwright run only when Playwright and its Chromium are installed."""
 import argparse
 import contextlib
 import datetime as dt
+import errno
 import importlib.util
 import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 from pathlib import Path
 
 os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
@@ -83,7 +87,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         scan._today = lambda: TODAY
         scan._now = lambda: dt.datetime(2027, 1, 10, 9, 0, 0)
-        scan._NET.update(any_success=False, down_hosts=set(), refused_hosts={}, chain_completed=set())
+        scan._NET.update(any_success=False, down_hosts=set(), refused_hosts={}, chain_completed=set(), misses={})
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         PAGES.clear()
@@ -91,16 +95,16 @@ class Base(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_scan(self, prof, state=True, days=8):
+    def run_scan(self, prof, state=True, days=8, include_seen=False, all_channels=False):
         args = argparse.Namespace(state=(self.dir / "state.json") if state else None, since_days=days,
-                                  details=False, detail_limit=0, include_seen=False,
+                                  details=False, detail_limit=0, include_seen=include_seen, all_channels=all_channels,
                                   out_dir=self.dir / "out", profile_path=Path("test-profile"))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
             code = scan.cmd_scan(prof, args)
         summary = json.loads(buf.getvalue())
-        files = sorted((self.dir / "out").glob("funding-scan-*.json"))
-        items = json.loads(files[-1].read_text()) if files else []
+        md, js = (self.dir / "out" / f for f in summary["files"])
+        items, self.md = json.loads(js.read_text(encoding="utf-8")), md.read_text(encoding="utf-8")
         return code, summary, items
 
     def state(self):
@@ -318,6 +322,34 @@ class WebListing(Base):
         self.assertEqual(summary["agent_checks"], [])
 
 
+def sitemap(entries, tag="url", cdata=False):
+    """A urlset (tag "url") or an index (tag "sitemap") of (path, lastmod) pairs."""
+    def w(v):
+        return f"<![CDATA[{v}]]>" if cdata else v
+    root = "urlset" if tag == "url" else "sitemapindex"
+    rows = "".join(f"<{tag}>\n\t<loc>{w(BASE + path)}</loc>\n\t"
+                   + (f"<lastmod>{w(mod)}</lastmod>" if mod else "")
+                   + f"<image:image><image:loc>{w(BASE + '/img.jpg')}</image:loc></image:image></{tag}>\n"
+                   for path, mod in entries)
+    return f'<?xml version="1.0" encoding="UTF-8"?>\n<{root}>\n{rows}</{root}>'
+
+
+FEED = ("<rss><channel><item><title>{title}</title><link>{link}</link><pubDate>Fri, 08 Jan 2027 10:00:00 GMT"
+        "</pubDate></item></channel></rss>")
+
+
+class Robustness(Base):
+    def test_named_profile_must_exist(self):
+        with self.assertRaises(SystemExit) as c:
+            scan.find_profile(self.dir / "typo.toml")
+        self.assertIn("typo.toml", str(c.exception))
+        with mock.patch.dict(os.environ, FUNDING_MONITOR_PROFILE=str(self.dir / "typo.toml")), self.assertRaises(SystemExit):
+            scan.find_profile(None)
+
+    def test_check_of_an_unknown_channel_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            scan.cmd_check(profile(channel("p", "/p")), argparse.Namespace(channel="q", blocked=False))
+
 class PlanAndCheck(Base):
     def test_check_reports_text_not_state(self):
         PAGES["/p"] = (200, page("Prog", FILLER))
@@ -419,7 +451,7 @@ class Bookkeeping(Base):
             self.assertEqual(self.state()["last_run"]["s"], TODAY.isoformat())
             self.assertEqual(self.state()["challenges"]["s"]["count"], run + 1)
         self.assertEqual(self.kinds(summary), [("s", "challenge")])
-        md = (self.dir / "out" / f"funding-scan-{TODAY.isoformat()}.md").read_text()
+        md = self.md
         self.assertIn("browser check-in in this profile", md)
         FAKE["s"] = "ok"
         _, summary, _ = self.run_scan(prof)

@@ -10,9 +10,10 @@ Subcommands
   check  test that each machine-readable channel is reachable and parseable
   scan   fetch, dedupe, score, and write Markdown + JSON
 
-Profile lookup order (first that exists wins):
-  --profile PATH, $FUNDING_MONITOR_PROFILE, ~/.config/funding-monitor/profile.toml,
-  ./profile.toml, <skill>/config/profile.toml
+Profile lookup: --profile PATH if given, otherwise $FUNDING_MONITOR_PROFILE if set. A profile
+named in one of these ways must exist, or the command stops with an error. With neither, the
+first of these that exists is used:
+  ~/.config/funding-monitor/profile.toml, ./profile.toml, <skill>/config/profile.toml
 
 API keys come from environment variables named in the profile (never from the profile itself):
   SAM_API_KEY, SIMPLER_API_KEY by default. A ~/.config/funding-monitor/.env file with
@@ -109,10 +110,12 @@ def _now() -> dt.datetime:
 
 # ------------------------------------------------------------------ profile and env
 def find_profile(explicit: Path | None) -> Path:
-    cands = [explicit] if explicit else []
-    if os.environ.get("FUNDING_MONITOR_PROFILE"):
-        cands.append(Path(os.environ["FUNDING_MONITOR_PROFILE"]))
-    cands += [USER_DIR / "profile.toml", Path("profile.toml"), SKILL_DIR / "config" / "profile.toml"]
+    named = explicit or (Path(os.environ["FUNDING_MONITOR_PROFILE"]) if os.environ.get("FUNDING_MONITOR_PROFILE") else None)
+    if named:  # a mistyped path must not fall back to another profile
+        if named.expanduser().exists():
+            return named.expanduser()
+        sys.exit(f"No profile at {named}")
+    cands = [USER_DIR / "profile.toml", Path("profile.toml"), SKILL_DIR / "config" / "profile.toml"]
     for c in cands:
         if c and c.expanduser().exists():
             return c.expanduser()
@@ -174,11 +177,6 @@ def load_credential_specs() -> list[dict]:
     if CREDENTIALS_FILE.exists():
         return tomllib.loads(CREDENTIALS_FILE.read_text()).get("credential", [])
     return []
-
-
-def load_dotenv() -> None:
-    """Kept for compatibility: secrets are now resolved on demand by resolve_secret()."""
-    return
 
 
 # ------------------------------------------------------------------ http helpers
@@ -1501,6 +1499,8 @@ def cmd_credentials(prof: dict) -> int:
 def cmd_check(prof: dict, args) -> int:
     ctx = {"since_days": 30, "log": [], "check_mode": True}
     failed = 0
+    if args.channel and args.channel not in [c["id"] for c in prof["channel"]]:
+        sys.exit(f"No channel with id {args.channel} in {getattr(args, 'profile_path', 'the profile')}")
     for ch in prof["channel"]:
         if args.channel and ch["id"] != args.channel:
             continue
@@ -1969,7 +1969,6 @@ def main() -> int:
     args = ap.parse_args()
     if args.cmd == "init":
         return cmd_init(args)
-    load_dotenv()
     args.profile_path = find_profile(args.profile)
     prof = load_profile(args.profile_path)
     if args.cmd == "credentials":

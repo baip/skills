@@ -155,9 +155,9 @@ A scheduled or non-interactive run (cron, `codex exec`, `opencode run`, a schedu
 - Treat a run as unattended when a schedule, cron, `codex exec` or `opencode run` started it, when the prompt says it is scheduled or weekly, or when there is no way to ask the user. Then never wait for an answer or an approval.
 - Run only Scan. Setup, Add or change a channel and Join email lists need the user's confirmation, so never run them unattended. Steps that say "ask the user" become a line in Coverage notes.
 - Run from the working folder with the usual paths: `--state ./state.json --out-dir ./out`.
-- Require an existing profile with `is_template = false`. Exit status 3 means the profile is unfinished. Exit status 1 with "No profile found" on standard error means there is none. In both cases write `out/funding-digest-<date>.md` saying that setup is needed, and stop.
+- Require an existing profile with `is_template = false`. Exit status 3 means the profile is unfinished. Exit status 1 with "No profile found" or "No profile at <path>" on standard error means there is none. In these cases write `out/funding-digest-<date>.md` saying that setup is needed (or, for the second message, that the path may be mistyped), and stop.
 - Write the digest to `out/funding-digest-<date>.md` and end by giving its path. A reply alone may never be read. scan.py's own `funding-scan-<date>.md` is its sorted list, not the digest.
-- If scan.py exits with status 2, the digest says the network was blocked, and nothing else. Any other failure, including status 1 without "No profile found", is a failed scan: the digest reports the error, quoting scan.py's last lines of standard error, and never calls the week quiet.
+- If scan.py exits with status 2, the digest says the network was blocked, and nothing else. Any other failure, including status 1 without a "No profile" message, is a failed scan: the digest reports the error, quoting scan.py's last lines of standard error, and never calls the week quiet.
 - If `out/` itself cannot be written, put the whole digest in your final message instead, and say why.
 - If there is no email tool, list the email and alert channels as not checked. Do not try to connect one.
 - Do not change the profile, memory, subscriptions or keys. Put suggested changes in the digest for the user to approve.

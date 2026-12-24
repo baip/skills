@@ -28,7 +28,7 @@ Funding notices reach researchers through channels that overlap only partly: ass
 | `references/sources.md` | Source catalog with verification status. |
 | `references/institutions/*.md` | Verified channel blocks for specific institutions. |
 
-The shared skill contains no personal data. scan.py looks for the user's profile in this order, and the first that exists wins: `--profile PATH`, `$FUNDING_MONITOR_PROFILE`, `~/.config/funding-monitor/profile.toml`, `./profile.toml` in the current folder, and `config/profile.toml` in a personal copy of the skill. Pass `--profile` explicitly so a stray draft in the current folder never wins.
+The shared skill contains no personal data. Pass `--profile` in every command, so that a stray draft in the current folder never wins. A named profile that does not exist stops the command with "No profile at <path>". Without a name, scan.py takes the first profile in the places that `--help` lists.
 
 ## Paths used in commands
 
