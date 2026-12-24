@@ -20,7 +20,7 @@ Read this for coverage audits, for explaining why a channel exists, and when jud
 | NSF upcoming due dates RSS | `https://www.nsf.gov/rss/rss_www_funding_upcoming.xml` | none | **V 2026-10-09**. Deadlines in the next 30 days. Contains unescaped ampersands, which scan.py repairs. |
 | NIH Guide funding opportunities RSS | `https://grants.nih.gov/grants/guide/newsfeed/fundingopps.xml` | none | **V 2026-10-09** |
 | Simpler.Grants.gov API | `POST https://api.simpler.grants.gov/v1/opportunities/search` | `X-API-Key` | 401 without key **V 2026-10-09**. scan.py query path not live-tested. |
-| SAM.gov Get Opportunities v2 | `GET https://api.sam.gov/opportunities/v2/search` | `api_key` | Parameters per GSA documentation **V 2026-10-09**. scan.py query path not live-tested. |
+| SAM.gov Get Opportunities v2 | `GET https://api.sam.gov/opportunities/v2/search` | `api_key` | Parameters per GSA documentation **V 2026-10-09**. scan.py returned notices with a key in December 2026. |
 
 Grants.gov quirks observed 2026-10-09:
 
