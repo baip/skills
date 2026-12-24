@@ -691,6 +691,7 @@ def h_sam(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                 close=o.get("responseDeadLine") or o.get("reponseDeadLine") or "",
                 url=f"https://sam.gov/opp/{nid}/view", evidence="API"))
         time.sleep(1)
+    out = dict(sorted(out.items(), key=lambda x: x[1]["posted"] or "", reverse=True))  # the newest notice leads a merge
     ctx["log"].append(f"{ch['id']}: {len(out)} notices from {min(len(reqs), budget)} requests")
     return list(out.values())
 
@@ -1819,7 +1820,7 @@ def _canon_keys(r: dict) -> list[str]:
         m = _NUM_RX.search(f"{r.get('title', '')} {r.get('url', '')}")
         if m:
             num = r["number"] = m.group(1).upper()
-    if num:
+    if re.search(r"\d", num):  # not "TBD" or "N/A"
         keys.append("num:" + re.sub(r"[\s-]", "", num).upper())
     t = re.sub(r"[^a-z0-9]", "", (r.get("title") or "").lower())
     if len(t) >= 25:
@@ -1827,16 +1828,36 @@ def _canon_keys(r: dict) -> list[str]:
     return keys
 
 
+def _different(a: dict, b: dict) -> bool:
+    """Two records with the same title are different opportunities when both carry a number, a
+    Grants.gov id or a SAM.gov id and these disagree."""
+    def ids(r):
+        found = dict(k.split(":", 1) for k in _canon_keys(r) if not k.startswith("title:"))
+        if "num" in found:
+            found["num"] = re.sub(r"^(NSF|PD)(?=\d)", "", found["num"])
+        return found
+    x, y = ids(a), ids(b)
+    if "num" in x and "num" in y:
+        return x["num"] != y["num"]
+    return any(x[k] != y[k] for k in x.keys() & y.keys())
+
+
+def _same_label(a: dict, b: dict) -> bool:
+    """Two links of one listing can share a label, such as "View the full funding announcement"."""
+    return a["channel"] == b["channel"] and a.get("url") != b.get("url")
+
+
 def dedupe(items: list[dict]) -> list[dict]:
     """Merge records that share a Grants.gov id, SAM notice id, opportunity number, or a long
-    normalized title. API records are kept in preference to feed, email, or page records."""
+    normalized title (unless their numbers or ids differ). API records are kept in preference to feed, email, or page records."""
     rank = {"API": 0, "feed": 1, "page": 2}
     items = sorted(items, key=lambda r: rank.get(r.get("evidence", ""), 3))
     index: dict[str, dict] = {}
     out = []
     for r in items:
         keys = _canon_keys(r)
-        hit = next((index[k] for k in keys if k in index), None)
+        hit = next((index[k] for k in keys if k in index
+                    and not (k.startswith("title:") and (_different(index[k], r) or _same_label(index[k], r)))), None)
         if hit:
             hit.setdefault("also_in", []).append(r["channel"])
             for f in ("close", "text", "posted", "number"):
@@ -2003,7 +2024,8 @@ def cmd_scan(prof: dict, args) -> int:
     ctx["log"] += [f"{c['id']}: min_bucket {c['min_bucket']!r} is not one of {', '.join(rank)}, so it is ignored"
                    for c in prof["channel"] if c.get("min_bucket") and c["min_bucket"] not in rank]
     for r in items:
-        f = floors.get(r["channel"]) or ("possible" if r.get("watch") else None)
+        f = max((floors[c] for c in [r["channel"]] + r.get("also_in", []) if c in floors),
+                key=rank.get, default="possible" if r.get("watch") else None)
         if f and rank.get(r["bucket"], 0) < rank[f] and r["bucket"] != "filtered":
             r["bucket"] = f
             r["flags"] = r.get("flags", [])

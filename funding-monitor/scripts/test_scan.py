@@ -376,6 +376,16 @@ class Robustness(Base):
         self.assertEqual(self.grants_gov(error="x")[1]["failed_channels"], ["gg"])
         self.assertIn("query 'q' has 1400 hits, only 1000 read", self.grants_gov(hitCount=1400, oppHits=[])[1]["agent_checks"][0]["reason"])
 
+    def test_newest_sam_notice_leads_and_is_news(self):
+        def answer(*notices):
+            return lambda *a, **k: {"opportunitiesData": [dict(title="Office call", solicitationNumber="HR-1", **n) for n in notices]}
+        ch = channel("sam", "", handler="sam")
+        old, new = dict(noticeId="n1", postedDate="2027-01-04"), dict(noticeId="n2", postedDate="2027-01-09")
+        for notices, uids in (((old, dict(noticeId="n0", postedDate=None)), ["sam:n1"]), ((old, new), ["sam:n2"]), ((old, new), [])):
+            with mock.patch.object(scan, "_json", answer(*notices)), mock.patch.object(scan.time, "sleep"), \
+                    mock.patch.object(scan, "get_secret", lambda n: "k3y"):
+                self.assertEqual([r["uid"] for r in self.run_scan(profile(ch))[2]], uids)
+
     def test_state_is_saved_when_the_working_folder_is_lost_during_the_scan(self):
         PAGES["/f"] = (200, FEED.format(title="Materials", link="http://x/1"))
         args = argparse.Namespace(state=Path("state.json"), since_days=8, details=False, detail_limit=0, include_seen=False,
@@ -515,6 +525,32 @@ class Robustness(Base):
         run = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr[-500:])
         self.assertIn("Dates \u2013 2027", next((self.dir / "o").glob("*.md")).read_text(encoding="utf-8"))
+
+
+class Merging(Base):
+    def rec(self, uid, title="Community Health Workforce Development Program", **kw):
+        return scan._rec(uid=uid, id=uid, source=kw.pop("source", "f"), channel=kw.pop("channel", "f"), title=title,
+                         evidence="API", **kw)
+
+    def test_same_title_with_other_numbers_stays_apart(self):
+        a = self.rec("gg:1", source="grants.gov", number="HRSA-27-001")
+        b = self.rec("gg:2", source="grants.gov", number="HRSA-27-002")
+        self.assertEqual(len(scan.dedupe([a, b])), 2)
+
+    def test_a_number_without_digits_is_no_number(self):
+        self.assertEqual(len(scan.dedupe([self.rec("a", title="One", number="TBD"), self.rec("b", title="Two", number="TBD")])), 2)
+
+    def test_same_title_still_merges_across_sources(self):
+        for x, y in ((dict(number="27-504"), dict(number="NSF 27-504")), (dict(number="HR0011-26-S-0001"), dict(number="HR001126S0001")),
+                     (dict(number="HRSA-27-001"), dict())):
+            self.assertEqual(len(scan.dedupe([self.rec("a", **x), self.rec("b", **y)])), 1, (x, y))
+
+    def test_min_bucket_survives_a_merge(self):
+        for path, link in (("/f1", "http://x/1"), ("/f2", "http://x/2")):
+            PAGES[path] = (200, FEED.format(title="Limited submission for a museum of glass", link=link))
+        prof = profile(channel("f1", "/f1", handler="rss"), channel("f2", "/f2", handler="rss", min_bucket="possible"))
+        _, _, items = self.run_scan(prof)
+        self.assertEqual([(r["channel"], r["also_in"], r["bucket"]) for r in items], [("f1", ["f2"], "possible")])
 
 
 class Windows(Base):
@@ -681,6 +717,13 @@ class Deadlines(Base):
                 ("Deadline: March 1, 2026. " + "x " * 60, "Deadline: March 1, 2026")):
             self.assertIn(expected, scan._close_text(text))
             self.assertEqual(bool(expected), bool(scan._close_text(text)), text)
+
+    def test_links_that_share_a_label_stay_apart(self):
+        link = '<a href="/opp/{}">View the full funding announcement</a>'
+        prof = profile(channel("w", "/list", handler="web", link_pattern="/opp/"))
+        for n, new in ((2, 2), (3, 1)):
+            PAGES["/list"] = (200, "".join(link.format(i) for i in range(n)))
+            self.assertEqual(len(self.run_scan(prof)[2]), new)
 
     def test_timestamps_count_as_dates(self):
         self.assertTrue(scan._ANY_DATE.search("2027-02-01T17:00:00-05:00"))
