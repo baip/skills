@@ -53,8 +53,8 @@ When scan.py reaches no host at all, it says so instead of producing an empty di
 
 - `scan` exits with status 2, prints "Every channel that needs the network failed" on standard error, puts the same line at the top of the Markdown output, and sets `"network_down": true` in the JSON summary.
 - `check` exits with status 2 and prints the same warning.
-- Failed channels are listed in `failed_channels` and are not marked as run in the state file, so the next run retries them.
-- After three hosts fail with nothing reached, the rest fail at once, so a blocked run takes seconds.
+- Failed channels are listed in `failed_channels` and are not marked as run in the state file, so the next run retries them. The same holds for `partly_failed_channels`, which keep the items they found.
+- After three hosts fail with nothing reached, other hosts with the same endings (such as `.gov`) fail at once, so a blocked run takes seconds, or a few minutes when the network hangs instead of refusing.
 
 Never report "nothing new" from such a run. Ask for network access (below) and run it again. One or two failed channels while others work point to a problem with those sources. Report them in Coverage notes.
 
@@ -184,5 +184,5 @@ A scheduled or non-interactive run (cron, `codex exec`, `opencode run`, a schedu
 - You may run `scan.py --profile <profile> check --blocked` in the first month of a browser check-in's reminder period. Report a `REACHABLE NOW` channel in Coverage notes as a suggestion to restore it, and leave the profile as it is.
 - Put due browser check-ins (`manual_reminders` with `check_in_browser`) and every channel in `refused_channels` first in the digest, under "Check in your own browser", each with its link, so the user sees them with or before the results. If the run's results are delivered as a message, send these reminders in the same message or just before it.
 - Work through `agent_checks` in unattended runs too (Scan step 4 in SKILL.md): read the saved text of each kind `read` entry, and check each kind `browse` entry with the agent's own browser tool. Only list a `browse` entry as not checked when the agent has no browser tool and, for an entry whose reason is that Playwright is not installed here, Playwright cannot be installed either. A channel with `agent_check = "always"` is handed over on every run that checks it (as its `frequency` schedules). The template's Moore channel asks for its science page and every initiative page linked from it, about ten pages a week. List `user_checks` with the other reminders under "Check in your own browser"; never check those with the agent's own tool.
-- For a channel in `refused_channels` or `failing_channels`, suggest the fix in Coverage notes (a browser check-in for a refusal, a look in the user's own browser for repeated failures, and for kind `challenge` a browser check-in in the user's profile when the agent's own browser tool is also blocked, since another agent's network may reach the site) and leave the profile as it is.
+- For a channel in `refused_channels` or `failing_channels`, suggest the fix in Coverage notes (a browser check-in for a refusal, a look in the user's own browser for repeated failures, for kind `no key` adding the key or turning the channel off, and for kind `challenge` a browser check-in in the user's profile when the agent's own browser tool is also blocked, since another agent's network may reach the site) and leave the profile as it is.
 - Never send email. Leave drafts only if the user asked for them.

@@ -25,7 +25,7 @@ Read this for coverage audits, for explaining why a channel exists, and when jud
 Grants.gov quirks observed 2026-10-09:
 
 - `keyword` matching is fuzzy and returns unrelated agencies. scan.py scores on title and synopsis instead of trusting query hits.
-- `dateRange` takes a day count and buckets by week. scan.py also filters on `openDate`.
+- `dateRange` takes a day count that includes today, so 8 reaches back 7 days (checked 2026-12-23). scan.py asks for one day more and filters on `openDate`.
 - "OR" inside one keyword string is not a Boolean union. Send one term per query.
 - Applicant type codes: 06 public higher education, 20 private higher education, 12 nonprofit 501(c)(3), 25 "others, see text", 99 unrestricted.
 

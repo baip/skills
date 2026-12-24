@@ -22,6 +22,7 @@ Prefer the most structured option the source offers, because structure gives dat
 2. Add the block with `enabled = true`, then run `python3 <skill-dir>/scripts/scan.py --profile <profile> check --channel <id>`.
 3. Read the result:
    - `OK (n items)`: look at a few items in a scan without `--state` and with `--out-dir ./out/period`, to confirm the links are real opportunities, not navigation.
+   - `OK, but also handed to the agent (n items)`: the channel returned items, but something else needs a look. The reason is in the log line.
    - `REACHABLE, nothing new in the last 30 days`: the source answered but had nothing in the test window. Normal for quiet feeds.
    - `WATCHABLE`, with the text length, line count and first lines: a page watch read real content. Check that the first lines are the page's content, not navigation.
    - `THIN`: the page came back with too little text, usually because it is built by JavaScript. Switch it to `handler = "browser"` (a rendered page watch), or raise or lower `min_text_chars` if the page is genuinely short.
@@ -115,6 +116,8 @@ max_requests_per_run = 4
 `frequency` controls skipping only when scans run with `--state`. Without a state file every enabled channel runs each scan. A weekly channel is due after 6 days and a monthly one after 27, so a scan run a few hours early does not skip it. `--all-channels` scans every enabled channel, due or not.
 
 Many Grants.gov calls stay open for longer than 60 days. To list those once, scan without `--state`, with a copy of the profile that holds only the Grants.gov channel, and with `--since-days 2500 --out-dir ./out/period`.
+
+A channel can also be read only in part: a search or a page failed, or there were more new pages than `max_pages`. It keeps its items, is named in `partly_failed_channels`, and does not count as run, so the next scan covers the same days again.
 
 ## Worked examples
 

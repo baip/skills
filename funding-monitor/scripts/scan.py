@@ -188,7 +188,7 @@ def load_credential_specs() -> list[dict]:
 # different hosts fail with nothing reached, every request fails fast. A host that this agent's own
 # network refuses (its proxy answers the tunnel request with 403, for example) is recorded apart,
 # because the site itself may be up: the user can still check it in their own browser.
-_NET = {"any_success": False, "down_hosts": set(), "refused_hosts": {}, "chain_completed": set()}
+_NET = {"any_success": False, "down_hosts": set(), "refused_hosts": {}, "misses": {}, "chain_completed": set()}
 _REFUSAL_RX = re.compile(r"Tunnel connection failed: (403|405|407|451)\b")
 REFUSED_NOTE = "refused by this agent's network"
 
@@ -347,8 +347,14 @@ def _complete_chain(host: str) -> bool:
     return _TLS_CTX[host] is not None
 
 
+def _tld(host: str) -> str:
+    """The last part of a host name. When three hosts give no answer, the network counts as down only for
+    hosts with the same endings, because .gov sites, for example, can refuse a whole address range."""
+    return host.split(":")[0].rsplit(".", 1)[-1]
+
+
 def _request(url: str, data: dict | None = None, headers: dict | None = None, timeout: int = TIMEOUT,
-             mark_down: bool = True) -> bytes:
+             mark_down: bool = True, attempts: int = 3) -> bytes:
     hdrs = {"User-Agent": UA}
     body = None
     if data is not None:
@@ -360,12 +366,13 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
         raise _refusal(host)
     if host in _NET["down_hosts"]:
         raise urllib.error.URLError(f"{host} could not be reached earlier in this run")
-    if not _NET["any_success"] and len(_NET["down_hosts"]) >= 3:
+    unreached = _NET["down_hosts"] | set(_NET["misses"])
+    if not _NET["any_success"] and len(unreached) >= 3 and _tld(host) in {_tld(h) for h in unreached}:
         raise urllib.error.URLError("network unreachable: no host could be reached in this run")
     req = urllib.request.Request(url, data=body, headers=hdrs, method="POST" if body else "GET")
     last = None
     tries = 0
-    for attempt in range(3):
+    for attempt in range(attempts):
         tries += 1
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=_TLS_CTX.get(host)) as r:
@@ -381,7 +388,8 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
             _NET["any_success"] = True  # the server answered, so the network works
             if e.code in (403, 429, 503):
                 try:
-                    who = _blocked_by(e.read())
+                    e.body = e.read()  # kept for the caller, because it can be read only once
+                    who = _blocked_by(e.body)
                 except Exception:  # noqa: BLE001
                     who = ""
                 if who:
@@ -389,7 +397,7 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
             if e.code in (400, 401, 403, 404, 422, 429):
                 raise
             last = e
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
             last = e
             if _REFUSAL_RX.search(str(getattr(e, "reason", e))):
                 # A policy answer from the agent's own network, not a transient failure: no retry.
@@ -400,12 +408,14 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
                     _NET["chain_completed"].add(host)
                     continue  # retry at once with the completed chain
             if not _NET["any_success"]:
+                if mark_down:
+                    _NET["misses"][host] = _NET["misses"].get(host, 0) + 1
                 break  # nothing has worked yet: likely a blocked network, so do not wait
-        if attempt < 2:
+        if attempt < attempts - 1:
             time.sleep(2 * (attempt + 1))
     # Mark a host down only after all three tries failed, and never because of a side request
     # such as robots.txt, so one failed request does not take a site offline for the run.
-    if mark_down and tries >= 3 and not isinstance(last, urllib.error.HTTPError):
+    if mark_down and max(tries, _NET["misses"].get(host, 0)) >= 3 and not isinstance(last, urllib.error.HTTPError):
         _NET["down_hosts"].add(host)
     raise last  # type: ignore[misc]
 
@@ -434,7 +444,10 @@ def _parse_date(s: str | None) -> dt.date | None:
         except ValueError:
             continue
     m = re.match(r"(\d{4}-\d{2}-\d{2})", s)
-    return dt.date.fromisoformat(m.group(1)) if m else None
+    try:
+        return dt.date.fromisoformat(m.group(1)) if m else None
+    except ValueError:  # an impossible date, such as 2027-02-30
+        return None
 
 
 def _rec(**kw) -> dict:
@@ -442,6 +455,10 @@ def _rec(**kw) -> dict:
             "agency_code": "", "status": "", "doc_type": "", "posted": "", "close": "", "url": "",
             "text": "", "evidence": ""}
     base.update(kw)
+    base["title"] = html.unescape(base["title"] or "")
+    for k, v in base.items():  # a line break in a source's field must not start a line of the report
+        if isinstance(v, str) and k not in ("uid", "text"):
+            base[k] = " ".join(v.split())
     return base
 
 
@@ -455,6 +472,18 @@ def _set_outcome(ctx: dict, ch: dict, outcome: str) -> None:
     cur = ctx.setdefault("outcome", {}).get(ch["id"])
     if cur is None or _OUTCOME_RANK[outcome] > _OUTCOME_RANK[cur]:
         ctx["outcome"][ch["id"]] = outcome
+
+
+def _partly_failed(ctx: dict, ch: dict) -> None:
+    """A channel was read only in part. It keeps its items, is named in the report, and does not
+    count as run, so the next run covers the same days again."""
+    ctx.setdefault("partial", set()).add(ch["id"])
+
+
+def _no_key(ctx: dict, ch: dict, env: str) -> None:
+    ctx["log"].append(f"{ch['id']}: skipped, {env} not found in any supported delivery form (run: scan.py credentials)")
+    ctx.setdefault("no_key", set()).add(ch["id"])
+    _set_outcome(ctx, ch, "failed")
 
 
 def _hand_off(ctx: dict, ch: dict, reason: str, kind: str = "browse", path=None, size: int | None = None) -> None:
@@ -503,22 +532,31 @@ def _agent_check(ch: dict, ctx: dict) -> None:
 # ------------------------------------------------------------------ handlers
 def h_grants_gov(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     queries = ch.get("queries") or prof.get("queries", {}).get("api", [])
-    hits: dict[str, dict] = {}
-    for kw in queries:
-        payload = {"keyword": kw, "oppStatuses": "forecasted|posted", "rows": 100,
-                   "dateRange": str(ctx["since_days"])}
+
+    def search(payload: dict, what: str) -> list[dict]:
         try:
             d = _json(GG_SEARCH, payload)["data"]
+            found = d["oppHits"]  # an error answer has none
         except Exception as e:  # noqa: BLE001
-            ctx["log"].append(f"{ch['id']}: query '{kw}' failed: {e}")
-            continue
-        for h in d.get("oppHits", []):
-            hits.setdefault(h["id"], _rec(
-                source="grants.gov", channel=ch["id"], uid=f"gg:{h['id']}", id=h["id"],
-                number=h.get("number", ""), title=h.get("title", ""), agency=h.get("agency", ""),
-                agency_code=h.get("agencyCode", ""), status=h.get("oppStatus", ""),
-                doc_type=h.get("docType", ""), posted=h.get("openDate", ""), close=h.get("closeDate", ""),
-                url=GG_VIEW.format(id=h["id"]), evidence="API"))
+            ctx["log"].append(f"{ch['id']}: {what} failed: {e}")
+            _partly_failed(ctx, ch)
+            return []
+        if int(d.get("hitCount") or 0) > payload["rows"]:
+            _hand_off(ctx, ch, f"{what} has {d['hitCount']} hits, only {payload['rows']} read")
+        return found
+
+    def rec(h: dict) -> dict:
+        return _rec(source="grants.gov", channel=ch["id"], uid=f"gg:{h['id']}", id=h["id"],
+                    number=h.get("number", ""), title=h.get("title", ""), agency=h.get("agency", ""),
+                    agency_code=h.get("agencyCode", ""), status=h.get("oppStatus", ""),
+                    doc_type=h.get("docType", ""), posted=h.get("openDate", ""), close=h.get("closeDate", ""),
+                    url=GG_VIEW.format(id=h["id"]), evidence="API")
+    hits: dict[str, dict] = {}
+    for kw in queries:
+        for h in search({"keyword": kw, "oppStatuses": "forecasted|posted", "rows": 1000,
+                         "dateRange": str(ctx["since_days"] + 1)},  # N reaches back only N - 1 days (seen 2026-12-23)
+                        f"query '{kw}'"):
+            hits.setdefault(h["id"], rec(h))
         time.sleep(0.3)
     cutoff = _today() - dt.timedelta(days=ctx["since_days"])
     out = [r for r in hits.values() if (_parse_date(r["posted"]) or _today()) >= cutoff]
@@ -526,18 +564,26 @@ def h_grants_gov(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     return out
 
 
-def enrich_grants_gov(items: list[dict], ctx: dict, limit: int) -> None:
-    n = 0
-    for r in items:
-        if r["source"] != "grants.gov" or n >= limit:
-            continue
+def enrich_grants_gov(items: list[dict], ctx: dict, limit: int) -> tuple[int, list[dict]]:
+    """Add the synopsis and eligibility of each call. Returns the number of calls that got them, and,
+    when the service is down (five failures in a row, or no answer at all), the calls that did not."""
+    calls = [r for r in items if r["source"] == "grants.gov"]
+    n = failures = 0
+    left = []
+    for i, r in enumerate(calls[:limit]):
         try:
             d = _json(GG_FETCH, {"opportunityId": int(r["id"])})["data"]
+            s = d.get("synopsis") or d.get("forecast") or {}
         except Exception as e:  # noqa: BLE001
             ctx["log"].append(f"grants.gov detail {r['number']} failed: {e}")
+            left.append(r)
+            failures += 1
+            if failures == 5:
+                left += calls[i + 1:limit]
+                break
             continue
+        failures = 0
         n += 1
-        s = d.get("synopsis") or d.get("forecast") or {}
         r["text"] = _clean(s.get("synopsisDesc") or s.get("forecastDesc"))[:3000]
         r["eligibility_codes"] = [a.get("id") for a in (s.get("applicantTypes") or [])]
         r["eligibility_note"] = _clean(s.get("applicantEligibilityDesc"))[:400]
@@ -546,13 +592,15 @@ def enrich_grants_gov(items: list[dict], ctx: dict, limit: int) -> None:
         r["est_funding"] = s.get("estimatedFundingFormatted") or s.get("estimatedFunding") or ""
         r["response_desc"] = _clean(s.get("responseDateDesc"))[:300]
         time.sleep(0.3)
-    ctx["log"].append(f"grants.gov: fetched details for {n} opportunities")
+    ctx["log"].append(f"grants.gov: fetched details for {n} opportunities"
+                      + (f", {len(calls) - limit} more are scored by title only (--detail-limit)" if len(calls) > limit else ""))
+    return n, left if failures == 5 or not n else []
 
 
 def h_simpler(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     key = get_secret(ch.get("key_env", "SIMPLER_API_KEY"))
     if not key:
-        ctx["log"].append(f"{ch['id']}: skipped, {ch.get('key_env', 'SIMPLER_API_KEY')} not found in any supported delivery form (run: scan.py credentials)")
+        _no_key(ctx, ch, ch.get("key_env", "SIMPLER_API_KEY"))
         return []
     start = (_today() - dt.timedelta(days=ctx["since_days"])).isoformat()
     out: dict[str, dict] = {}
@@ -566,7 +614,11 @@ def h_simpler(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             d = _json(SIMPLER_SEARCH, payload, {"X-API-Key": key})
         except Exception as e:  # noqa: BLE001
             ctx["log"].append(f"{ch['id']}: query '{kw}' failed: {e}")
+            _partly_failed(ctx, ch)
             continue
+        total = int((d.get("pagination_info") or {}).get("total_records") or 0)
+        if total > payload["pagination"]["page_size"]:
+            _hand_off(ctx, ch, f"query '{kw}' has {total} hits, only {payload['pagination']['page_size']} read")
         for o in d.get("data", []):
             oid = str(o.get("opportunity_id") or o.get("legacy_opportunity_id") or "")
             s = o.get("summary") or {}
@@ -590,7 +642,7 @@ def h_sam(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     env = ch.get("key_env", "SAM_API_KEY")
     key = get_secret(env)
     if not key:
-        ctx["log"].append(f"{ch['id']}: skipped, {env} not found in any supported delivery form (run: scan.py credentials)")
+        _no_key(ctx, ch, env)
         return []
     today = _today()
     base = {"postedFrom": (today - dt.timedelta(days=ctx["since_days"])).strftime("%m/%d/%Y"),
@@ -601,26 +653,33 @@ def h_sam(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     out: dict[str, dict] = {}
     for i, extra in enumerate(reqs):
         if i >= budget:
-            ctx["log"].append(f"{ch['id']}: request budget {budget} reached, {len(reqs) - budget} skipped")
+            _hand_off(ctx, ch, f"request budget {budget} reached, {len(reqs) - budget} of the profile's requests skipped")
             break
         q = {**base, **extra}
         url = SAM_SEARCH + "?" + urllib.parse.urlencode(q, doseq=True)
         url = url + "&" + urllib.parse.urlencode({"api_key": key})
         try:
             d = _json(url)
+            if d.get("totalRecords", 1) and not d.get("opportunitiesData"):
+                raise ValueError(f"the answer holds no list of notices: {_clean(json.dumps(d))[:160]}")
         except urllib.error.HTTPError as e:
             body = ""
             try:
-                body = _clean(e.read().decode("utf-8", "replace"))[:160]
+                body = _clean((getattr(e, "body", None) or e.read()).decode("utf-8", "replace"))[:160]
             except Exception:  # noqa: BLE001
                 pass
             hint = {401: "key rejected", 403: "key rejected or not yet active", 404: "no data, or key invalid (SAM.gov returns 404 for both)",
                     429: "daily quota spent"}.get(e.code, "")
             ctx["log"].append(f"{ch['id']}: {extra} HTTP {e.code} ({hint})" + (f" Response: {body}" if body else ""))
+            if e.code != 404:  # 404 is also the answer when there is no data
+                _partly_failed(ctx, ch)
             continue
         except Exception as e:  # noqa: BLE001
             ctx["log"].append(f"{ch['id']}: {extra} failed: {e}")
+            _partly_failed(ctx, ch)
             continue
+        if int(d.get("totalRecords") or 0) > base["limit"]:
+            _hand_off(ctx, ch, f"{extra} has {d['totalRecords']} notices, only {base['limit']} read")
         for o in d.get("opportunitiesData") or []:
             nid = o.get("noticeId", "")
             out.setdefault(nid, _rec(
@@ -741,7 +800,7 @@ def _allowed(url: str, ch: dict, prof: dict, ctx: dict) -> bool:
     Fetches made despite a disallowance are logged."""
     respect = prof.get("fetching", {}).get("respect_robots", False) and not ch.get("ignore_robots", False)
     if respect:
-        if _robots_ok(url, [], ch["id"]):
+        if _robots_ok(url, [], ch["id"], attempts=3):
             return True
         _hand_off(ctx, dict(ch, url=url), "robots.txt disallows automated fetching and this profile honors it",
                   kind="user")
@@ -752,13 +811,13 @@ def _allowed(url: str, ch: dict, prof: dict, ctx: dict) -> bool:
     return True
 
 
-def _robots_ok(url: str, log: list, cid: str) -> bool:
+def _robots_ok(url: str, log: list, cid: str, attempts: int = 1) -> bool:
     """Minimal robots.txt check for the '*' group with wildcard support and longest-match
     precedence. urllib.robotparser is avoided because it treats a 403 on robots.txt (common
     with web application firewalls) as 'disallow everything' and ignores wildcards."""
     p = urllib.parse.urlparse(url)
     try:
-        txt = _request(f"{p.scheme}://{p.netloc}/robots.txt", mark_down=False).decode("utf-8", "replace")
+        txt = _request(f"{p.scheme}://{p.netloc}/robots.txt", timeout=10, mark_down=False, attempts=attempts).decode("utf-8", "replace")
     except Exception:  # noqa: BLE001
         return True  # no readable robots.txt
     rules, active, saw_agent, active_group_open = [], False, False, False
@@ -1341,6 +1400,8 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                                 agency=ch.get("agency", ""), agency_code=ch.get("agency_code", ""),
                                 doc_type="rendered link", url=href, evidence="page"))
         ctx["log"].append(f"{ch['id']}: rendered page, {len(out)} matching links")
+        if not out and not ch.get("may_be_empty"):
+            _hand_off(ctx, ch, "no links matched on the rendered page; the layout may have changed")
     else:
         lines = [ln for ln in (" ".join(x.split()) for x in watched_text.split("\n")) if len(ln) > 3]
         suf = ch.get("title_suffix", "")
@@ -1351,6 +1412,16 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
 
 HANDLERS = {"grants_gov": h_grants_gov, "simpler": h_simpler, "sam": h_sam, "rss": h_rss, "web": h_web,
             "sitemap": h_sitemap, "browser": h_browser, "page": h_page}
+
+
+def _run_handler(h, ch: dict, prof: dict, ctx: dict) -> list[dict]:
+    """Run one channel. An unexpected error fails that channel, not the whole run."""
+    try:
+        return h(ch, prof, ctx)
+    except Exception as e:  # noqa: BLE001
+        ctx["log"].append(f"{ch['id']}: handler failed: {type(e).__name__}: {str(e)[:200]}")
+        _set_outcome(ctx, ch, "failed")
+        return []
 
 
 # ------------------------------------------------------------------ scoring
@@ -1524,7 +1595,7 @@ def cmd_check(prof: dict, args) -> int:
             test["max_requests_per_run"] = 1
         n0 = len(ctx["log"])
         ctx.get("outcome", {}).pop(ch["id"], None)  # one ctx is shared across channels
-        items = h(test, prof, ctx)
+        items = _run_handler(h, test, prof, ctx)
         msgs = "; ".join(ctx["log"][n0:])
         outcome = ctx.get("outcome", {}).get(ch["id"])
         bad = channel_failed(items, ctx["log"][n0:], outcome)
@@ -1535,9 +1606,9 @@ def cmd_check(prof: dict, args) -> int:
         elif ch.get("handler") == "page" or _is_browser_watch(ch):
             label = "FAILED" if bad else "WATCHABLE"
         else:
-            label = "OK" if items else ("FAILED" if bad else "REACHABLE, nothing new in the last 30 days")
+            label = ("OK, but also handed to the agent" if outcome == "handed_off" else "OK") if items else ("FAILED" if bad else "REACHABLE, nothing new in the last 30 days")
         print(f"- {ch['id']}: {label} ({len(items)} items) {msgs}")
-        failed += bad
+        failed += bad and ch["id"] not in ctx.get("no_key", ())
     for host in sorted(_NET["chain_completed"]):
         print(f"note: {host} sent an incomplete certificate chain. The missing intermediate was fetched "
               "from the certificate's CA Issuers address and verified against the system's trusted roots.")
@@ -1598,6 +1669,9 @@ def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -
         lines += [f"**{NETWORK_HINT}**", ""]
     elif ctx.get("failed_banner"):
         lines += [f"**Channels that failed this run (see the run log):** {', '.join(ctx['failed_banner'])}.", ""]
+    if ctx.get("partial_banner"):
+        lines += ["**Channels only partly read this run, so they may miss items (retried next run, see the run "
+                  f"log):** {', '.join(ctx['partial_banner'])}.", ""]
     for key, label in [("strong", "Strong fit"), ("possible", "Possible fit"), ("low", "Low relevance"),
                        ("filtered", "Filtered out (audit these)")]:
         grp = sorted([r for r in items if r["bucket"] == key], key=lambda r: -r["score"])
@@ -1650,6 +1724,7 @@ def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -
                   "too, leave it; if it works for you, see the advice for its kind of failure.", ""]
         advice = {"refused": "this agent's network refuses the site: consider a browser check-in",
                   "blocked": "bot protection: consider a browser check-in",
+                  "no key": "its API key was not found (run: scan.py credentials)",
                   "error": "the site did not answer or returned an error",
                   "thin": 'the page looks built by JavaScript: try handler = "browser"',
                   "challenge": "the site answers scan.py's rendering with a bot-protection screen every run "
@@ -1777,7 +1852,7 @@ def cmd_scan(prof: dict, args) -> int:
     ctx["state"], ctx["stateful"] = state, bool(args.state)
     items, manual = [], []
     failed, blocked, refused, thin = [], [], [], []
-    ran_ok, challenge_runs = [], {}  # applied to state once the run knows the network was up
+    ran_ok, challenge_runs, streaks = [], {}, {}  # applied to state once the run knows the network was up
     today = _today().isoformat()
     stamp = _run_stamp(out_dir)
     ctx["pages_dir"] = _prepare_pages_dir(out_dir, stamp)
@@ -1806,7 +1881,7 @@ def cmd_scan(prof: dict, args) -> int:
                 ctx["since_days"] = max(args.since_days, min(gap, 90))
                 ctx["log"].append(f"{ch['id']}: window widened to {gap} days, back to {last}" if gap <= 90 else
                                   f"{ch['id']}: last fully read on {last}, but the window is {ctx['since_days']} days, so anything older was not read")
-        got = h(ch, prof, ctx)
+        got = _run_handler(h, ch, prof, ctx)
         ctx["since_days"] = args.since_days
         items += got
         new_log = ctx["log"][n0:]
@@ -1819,6 +1894,8 @@ def cmd_scan(prof: dict, args) -> int:
         if any(REFUSED_NOTE in m for m in new_log):
             refused.append(ch)
             kind = "refused"
+        if ch["id"] in ctx.get("no_key", ()):
+            kind = "no key"
         if outcome == "thin" and args.state:
             # Keep the last good snapshot; only count thin runs in a row.
             rec = state.setdefault("pages", {}).setdefault(ch["id"], {})
@@ -1838,11 +1915,10 @@ def cmd_scan(prof: dict, args) -> int:
             failed.append(ch["id"])  # not marked as run, so it is retried next time
             # Count failed scans in a row, so a channel that keeps failing is raised with the user
             # while it is still retried every run.
-            f = state.setdefault("failures", {}).get(ch["id"]) or {"count": 0, "since": today}
-            f.update(count=f["count"] + 1, last=today, kind=kind,
-                     error=next((m for m in reversed(new_log) if _FAIL_RX.search(m)), "")[:300])
-            state["failures"][ch["id"]] = f
-        else:
+            f = state.get("failures", {}).get(ch["id"]) or {"count": 0, "since": today}
+            streaks[ch["id"]] = dict(f, count=f["count"] + 1, last=today, kind=kind,
+                                     error=next((m for m in reversed(new_log) if _FAIL_RX.search(m)), "")[:300])
+        elif ch["id"] not in ctx.get("partial", ()):
             ran_ok.append(ch["id"])
 
     # Page-watch items stand for a page, not an opportunity: never merge them with other records.
@@ -1850,14 +1926,29 @@ def cmd_scan(prof: dict, args) -> int:
     for r in items:
         score(r, prof)
     if args.details:
-        enrich_grants_gov([r for r in sorted(items, key=lambda r: -r["score"]) if r["bucket"] != "filtered"],
-                          ctx, args.detail_limit)
+        n, left = enrich_grants_gov([r for r in sorted(items, key=lambda r: -r["score"]) if r["bucket"] != "filtered"],
+                                    ctx, args.detail_limit)
+        runs = state.get("details_down", 0) + 1
+        if n:
+            state.pop("details_down", None)
+        if left:
+            state["details_down"] = runs
+            grants = next(c for c in prof["channel"] if c["id"] == left[0]["channel"])
+            if args.state and runs < 3:  # not recorded as seen, so they come back with details
+                ctx["log"].append(f"grants.gov: details are not answering, so {len(left)} calls are scored by title only and come back next run")
+                _partly_failed(ctx, grants)
+                for r in left:
+                    r["unread"] = True
+            else:
+                _hand_off(ctx, grants, f"details are not answering, so {len(left)} calls are scored by title only: open the ones that may fit")
         for r in items:
             score(r, prof)
 
     # Channels such as limited-submission lists can ask that their items never sink to "low".
-    floors = {c["id"]: c["min_bucket"] for c in prof["channel"] if c.get("min_bucket")}
     rank = {"filtered": 0, "low": 1, "possible": 2, "strong": 3}
+    floors = {c["id"]: c["min_bucket"] for c in prof["channel"] if c.get("min_bucket") in rank}
+    ctx["log"] += [f"{c['id']}: min_bucket {c['min_bucket']!r} is not one of {', '.join(rank)}, so it is ignored"
+                   for c in prof["channel"] if c.get("min_bucket") and c["min_bucket"] not in rank]
     for r in items:
         f = floors.get(r["channel"]) or ("possible" if r.get("watch") else None)
         if f and rank.get(r["bucket"], 0) < rank[f] and r["bucket"] != "filtered":
@@ -1872,7 +1963,7 @@ def cmd_scan(prof: dict, args) -> int:
         ctx["log"].append(f"state: {before - len(items)} previously seen items suppressed")
         now = _now().isoformat(timespec="seconds")
         for r in items:
-            if not r.get("watch"):
+            if not r.get("watch") and not r.get("unread"):
                 state["seen"].setdefault(r["uid"], now)
         for cid, snap in ctx.get("pages", {}).items():
             if cid not in failed:
@@ -1881,14 +1972,27 @@ def cmd_scan(prof: dict, args) -> int:
     for host in sorted(_NET["chain_completed"]):
         ctx["log"].append(f"{host}: incomplete certificate chain completed from its CA Issuers address "
                           "and verified against the system's trusted roots")
-    # A proxy that refuses a host has answered, so the agent has a network: not "network down".
-    network_down = bool(failed) and not items and not _NET["any_success"] and not _NET["refused_hosts"]
+    partial = sorted(ctx.get("partial", set()) - set(failed))
+    by_id = {c["id"]: c for c in prof["channel"]}
+    # One or two refused hosts say nothing about the network. Three that refuse or do not answer do.
+    network_down = (bool(set(failed) - ctx.get("no_key", set())) and not items and not _NET["any_success"]
+                    and (not _NET["refused_hosts"] or len(set(_NET["refused_hosts"]) | _NET["down_hosts"] | set(_NET["misses"])) >= 3))
     if network_down:
         ctx["agent_checks"], ctx["user_checks"] = [], []
     else:
         # Only a run with a working network counts as a run: after a network-down run the
         # channels stay due, and their failure and challenge streaks are kept.
-        for cid in ran_ok:
+        if streaks:
+            state.setdefault("failures", {}).update(streaks)
+        for cid in partial:
+            state.get("failures", {}).pop(cid, None)
+        for cid in partial + failed:
+            # Without a last run, the next run would look back from its own date and miss these days.
+            # Nor would it reach as far back as this one did, for example with --since-days 60.
+            days = max(args.since_days, EVERY.get(by_id[cid].get("frequency"), 0))  # so that it stays due
+            start = (_today() - dt.timedelta(days=days)).isoformat()
+            state["last_run"][cid] = min(start, state["last_run"].get(cid, start))
+        for cid in set(ran_ok) - set(partial):
             state.setdefault("last_run", {})[cid] = today
             state.get("failures", {}).pop(cid, None)
         for cid, what in challenge_runs.items():
@@ -1901,13 +2005,13 @@ def cmd_scan(prof: dict, args) -> int:
         if "challenges" in state and not state["challenges"]:
             del state["challenges"]
     handed = {e["id"] for e in ctx.get("agent_checks", []) + ctx.get("user_checks", [])}
+    ctx["partial_banner"] = [] if network_down else partial
     ctx["failed_channels"] = failed
     ctx["failed_banner"] = [cid for cid in failed if cid not in handed]
     ctx["blocked_channels"] = blocked
     ctx["refused_channels"] = refused
     ctx["network_down"] = network_down
     threshold = int(prof.get("fetching", {}).get("alert_after_failed_scans", 3))
-    by_id = {c["id"]: c for c in prof["channel"]}
     failing = [dict(id=cid, name=by_id.get(cid, {}).get("name", cid), url=by_id.get(cid, {}).get("url", ""), **f)
                for cid, f in sorted(state.get("failures", {}).items())
                if cid in failed and f["count"] >= threshold] if args.state else []
@@ -1971,7 +2075,7 @@ def cmd_scan(prof: dict, args) -> int:
                                             "check_in_browser": bool(c.get("check_in_browser"))}
                                            for c in manual if c.get("means") == "manual"],
                       "files": [f"funding-scan-{stamp}.md", f"funding-scan-{stamp}.json"],
-                      "counts": counts, "failed_channels": failed, "thin_channels": thin,
+                      "counts": counts, "failed_channels": failed, "partly_failed_channels": partial, "thin_channels": thin,
                       "network_down": network_down,
                       "state_saved": state_saved, "log": ctx["log"]}, indent=1))
     return 2 if network_down else 0
@@ -2004,7 +2108,7 @@ def main() -> int:
     ps.add_argument("--since-days", type=int, default=None)
     ps.add_argument("--state", type=Path, default=None)
     ps.add_argument("--details", action="store_true")
-    ps.add_argument("--detail-limit", type=int, default=150)
+    ps.add_argument("--detail-limit", type=int, default=300)
     ps.add_argument("--include-seen", action="store_true")
     ps.add_argument("--all-channels", action="store_true", help="also scan the channels that are not due yet")
     ps.add_argument("--out-dir", type=Path, default=Path("."))

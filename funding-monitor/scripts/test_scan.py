@@ -339,12 +339,42 @@ FEED = ("<rss><channel><item><title>{title}</title><link>{link}</link><pubDate>F
 
 
 class Robustness(Base):
+    def test_handler_error_fails_only_its_channel(self):
+        PAGES["/good"] = (200, FEED.format(title="Materials research call", link="http://x/1"))
+        prof = profile(channel("bad", "/good", handler="rss", item_pattern="("), channel("good", "/good", handler="rss"))
+        code, summary, items = self.run_scan(prof)
+        self.assertEqual((code, summary["failed_channels"], [r["channel"] for r in items]), (0, ["bad"], ["good"]))
+        self.assertTrue(scan.due(prof["channel"][0], self.state()))
+        self.assertEqual(self.state()["failures"]["bad"]["count"], 1)
+
     def test_second_scan_of_a_day_keeps_the_first_digest(self):
         PAGES["/good"] = (200, FEED.format(title="Materials research call", link="http://x/1"))
         prof = profile(channel("good", "/good", handler="rss"))
         names = [self.run_scan(prof)[1]["files"][0] for _ in range(3)]
         self.assertEqual(names, [f"funding-scan-{TODAY}{n}.md" for n in ("", "-2", "-3")])
         self.assertIn("Materials research call", (self.dir / "out" / names[0]).read_text(encoding="utf-8"))
+
+    def test_partly_failed_channel_keeps_items_and_is_not_marked_as_run(self):
+        def answer(url, data=None, headers=None):
+            if data["keyword"] == "bad":
+                raise OSError("no answer")
+            return {"data": {"oppHits": [{"id": "1", "number": "X-1", "title": "Materials", "openDate": "01/09/2027"}]}}
+        ch = channel("gg", "", handler="grants_gov", queries=["good", "bad"])
+        with mock.patch.object(scan, "_json", answer), mock.patch.object(scan.time, "sleep"):
+            _, summary, items = self.run_scan(profile(ch))
+        self.assertEqual((len(items), summary["failed_channels"], summary["partly_failed_channels"]), (1, [], ["gg"]))
+        self.assertEqual(self.state()["last_run"]["gg"], "2027-01-02")
+        self.assertIn("Channels only partly read this run", self.md)
+
+    def grants_gov(self, *hits, **answer):
+        ch = channel("gg", "", handler="grants_gov", queries=["q"])
+        data = answer or {"hitCount": len(hits), "oppHits": [dict(number="X-1", title="Materials call", **h) for h in hits]}
+        with mock.patch.object(scan, "_json", lambda *a: {"data": data}), mock.patch.object(scan.time, "sleep"):
+            return self.run_scan(profile(ch))
+
+    def test_grants_gov_error_answer_is_a_failure_and_a_cut_list_is_handed_over(self):
+        self.assertEqual(self.grants_gov(error="x")[1]["failed_channels"], ["gg"])
+        self.assertIn("query 'q' has 1400 hits, only 1000 read", self.grants_gov(hitCount=1400, oppHits=[])[1]["agent_checks"][0]["reason"])
 
     def test_state_is_saved_when_the_working_folder_is_lost_during_the_scan(self):
         PAGES["/f"] = (200, FEED.format(title="Materials", link="http://x/1"))
@@ -372,6 +402,54 @@ class Robustness(Base):
         (self.dir / "state.json").write_text("[]")
         with self.assertRaises(SystemExit):
             self.run_scan(prof)
+
+    def test_unknown_min_bucket_is_ignored_and_logged(self):
+        PAGES["/f"] = (200, FEED.format(title="Museum of glass", link="http://x/1"))
+        _, summary, items = self.run_scan(profile(channel("f", "/f", handler="rss", min_bucket="Possible")))
+        self.assertEqual(items[0]["bucket"], "low")
+        self.assertIn("min_bucket 'Possible' is not one of", " ".join(summary["log"]))
+
+    def test_sam_errors(self):
+        """A quota answer makes the channel partly failed and shows the server's words. HTTP 404 is
+        SAM.gov's answer for no data, so it does not."""
+        def answer(code):
+            def f(url, **kw):
+                if "good" in url:
+                    return {"opportunitiesData": [{"noticeId": "n1", "title": "Materials", "postedDate": "2027-01-09"}]}
+                e = scan.urllib.error.HTTPError(url, code, "x", {}, None)
+                e.body = b"quota message"
+                raise e
+            return f
+        ch = channel("sam", "", handler="sam", organizations=["good", "other"])
+        for code, partial in ((429, ["sam"]), (404, [])):
+            with mock.patch.object(scan, "_json", answer(code)), mock.patch.object(scan.time, "sleep"), \
+                    mock.patch.object(scan, "get_secret", lambda n: "k3y"):
+                _, summary, items = self.run_scan(profile(ch), state=False)
+            self.assertEqual((len(items), summary["partly_failed_channels"]), (1, partial))
+            self.assertIn("quota message", " ".join(summary["log"]))
+            self.assertNotIn("k3y", json.dumps(summary) + self.md)
+
+    def test_a_sam_answer_without_a_list_of_notices_is_not_a_full_read(self):
+        for answer, failed in (({"error": {"code": "OVER_RATE_LIMIT"}}, ["sam"]), ({"totalRecords": 35}, ["sam"]), ({"totalRecords": 0}, [])):
+            with mock.patch.object(scan, "_json", lambda *a, **k: answer), mock.patch.object(scan.time, "sleep"), \
+                    mock.patch.object(scan, "get_secret", lambda n: "k3y"):
+                _, summary, _ = self.run_scan(profile(channel("sam", "", handler="sam")))
+            self.assertEqual(summary["failed_channels"], failed)
+            self.assertEqual("sam" in self.state()["last_run"], not failed)
+
+    def test_error_body_is_kept_for_the_caller(self):
+        PAGES["/q"] = (429, "quota message")
+        with self.assertRaises(scan.urllib.error.HTTPError) as c:
+            scan._request(BASE + "/q")
+        self.assertEqual(c.exception.body, b"quota message")
+
+    def test_missing_key_is_a_failure_but_not_a_dead_network(self):
+        ch = channel("sam", "", handler="sam")
+        with mock.patch.object(scan, "get_secret", lambda n: None):
+            code, summary, _ = self.run_scan(profile(ch))
+        self.assertEqual((code, summary["failed_channels"], summary["network_down"]), (0, ["sam"], False))
+        self.assertEqual(self.state()["failures"]["sam"]["kind"], "no key")
+        self.assertTrue(scan.due(ch, self.state()))
 
     def test_state_is_replaced_whole_and_a_broken_one_is_named(self):
         PAGES["/p"] = (200, page("Prog", FILLER))
@@ -456,6 +534,13 @@ class Windows(Base):
         self.assertEqual(self.titles("2026-09-15"), ["2026-12-28", "2027-01-09"])
         self.assertIn("f: last fully read on 2026-09-15, but the window is 90 days, so anything older was not read", self.summary["log"])
 
+    def test_days_of_a_channel_that_never_worked_are_read_later(self):
+        for frequency in ("each scan", "weekly", "monthly"):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            self.assertEqual(self.titles(status=404, today=dt.date(2026, 12, 30), frequency=frequency), [])
+            self.assertEqual(self.summary["failed_channels"], ["f"])
+            self.assertEqual(self.titles(frequency=frequency), ["2026-12-28", "2027-01-09"])
+
     def test_due_allows_an_early_scan(self):
         for frequency, last, expected in (("weekly", 6, True), ("weekly", 5, False), ("biweekly", 13, True),
                                           ("monthly", 28, True), ("monthly", 21, False), ("daily", 0, False), ("each scan", 0, True)):
@@ -467,8 +552,104 @@ class Windows(Base):
             m = {"id": "m", "name": "m", "means": "manual", "url": "http://x", "months": months}
             self.assertEqual([r["id"] for r in self.run_scan(profile(m))[1]["manual_reminders"]], expected)
 
+    def test_failures_in_a_row_are_raised_at_the_threshold(self):
+        prof = profile(channel("f", "/gone", handler="rss"), alert_after_failed_scans=2)
+        self.assertEqual([len(self.run_scan(prof)[1]["failing_channels"]) for _ in range(3)], [0, 1, 1])
+
+    def test_a_hanging_network_is_given_up_soon(self):
+        opened = mock.Mock(side_effect=TimeoutError("timed out"))
+        chans = [dict(channel(f"c{i}", "", handler="rss"), url=f"https://h{i % 20}.example/{i}") for i in range(40)]
+        with mock.patch.object(scan.urllib.request, "urlopen", opened):
+            code, summary, _ = self.run_scan(profile(*chans))
+        self.assertEqual((code, opened.call_count), (2, 3))
+        self.assertEqual((summary["failing_channels"], self.state().get("failures")), ([], None))
+
+    def test_dead_hosts_of_one_kind_do_not_end_the_run(self):
+        def answer(req, **kw):
+            if ".gov/" in req.full_url:
+                raise TimeoutError("timed out")
+            return io.BytesIO(FEED.format(title="Materials call", link=req.full_url).encode())
+        chans = [dict(channel(f"c{i}", "", handler="rss"), url=u) for i, u in enumerate(
+            [f"https://h{i}.gov/x" for i in range(5)] + [f"https://h{i}.edu/x" for i in range(3)] + ["https://h0.gov/y"])]
+        with mock.patch.object(scan.urllib.request, "urlopen", side_effect=answer), mock.patch.object(scan.time, "sleep"):
+            code, summary, items = self.run_scan(profile(*chans))
+        self.assertEqual((code, len(items), len(summary["failed_channels"])), (0, 3, 6))
+
+    def test_an_answer_cut_short_is_tried_again(self):
+        cut = mock.MagicMock(**{"__enter__.return_value.read.side_effect": scan.http.client.IncompleteRead(b"x")})
+        scan._NET["any_success"] = True
+        with mock.patch.object(scan.urllib.request, "urlopen", side_effect=[cut, io.BytesIO(b"whole")]), mock.patch.object(scan.time, "sleep"):
+            self.assertEqual(scan._request("https://h.example/a"), b"whole")
+
+    def test_one_slow_start_does_not_take_a_host_offline(self):
+        answers = [TimeoutError("timed out"), io.BytesIO(b"<rss><channel></channel></rss>")]
+        with mock.patch.object(scan.urllib.request, "urlopen", side_effect=answers):
+            with self.assertRaises(TimeoutError):
+                scan._request("https://h.example/a")
+            self.assertIn(b"rss", scan._request("https://h.example/b"))
+
+    def test_every_host_refused_is_a_dead_network(self):
+        for n, code in ((1, 0), (3, 2)):
+            scan._NET.update(any_success=False, refused_hosts={})
+            chans = [dict(channel(f"c{i}", ""), url=f"https://h{i}.example/x") for i in range(n)]
+            with mock.patch.object(scan.urllib.request, "urlopen", side_effect=OSError("Tunnel connection failed: 403 Forbidden")):
+                got, summary, _ = self.run_scan(profile(*chans))
+            self.assertEqual((got, summary["network_down"], len(summary["refused_channels"])), (code, n > 2, n))
+
+
+class GrantsGov(Base):
+    def hit(self, i, **kw):
+        return {"id": str(i), "number": f"N-{i}", "title": f"Opportunity {i} on some subject or other", "openDate": "01/08/2027",
+                "closeDate": "", "oppStatus": "posted", **kw}
+
+    def scan_with(self, hits, detail, limit=150):
+        self.calls = []
+
+        def fake(url, data=None, headers=None):
+            self.calls.append((url.rsplit("/", 1)[-1], data))
+            if url == scan.GG_SEARCH:
+                return {"data": {"oppHits": hits, "hitCount": len(hits)}}
+            return {"data": detail(data["opportunityId"])}
+        prof = profile(channel("g", "", handler="grants_gov", queries=["q"]))
+        args = argparse.Namespace(state=self.dir / "state.json", since_days=8, details=True, detail_limit=limit,
+                                  include_seen=False, all_channels=False, out_dir=self.dir / "out", profile_path=Path("p"))
+        buf = io.StringIO()
+        with mock.patch.object(scan, "_json", fake), mock.patch.object(scan.time, "sleep"), contextlib.redirect_stdout(buf):
+            scan.cmd_scan(prof, args)
+        self.summary = json.loads(buf.getvalue())
+        self.md = (self.dir / "out" / self.summary["files"][0]).read_text(encoding="utf-8")
+        return json.loads((self.dir / "out" / self.summary["files"][1]).read_text(encoding="utf-8"))
+
+    def test_details_stop_when_the_service_is_down_and_the_calls_come_back(self):
+        def down(i):
+            raise OSError("502")
+        hits = [self.hit(i) for i in range(20)]
+        self.assertEqual(len(self.scan_with(hits, down)), 20)
+        self.assertEqual((len(self.calls), self.summary["partly_failed_channels"]), (6, ["g"]))
+        self.assertNotEqual(self.state()["last_run"]["g"], TODAY.isoformat())
+        items = self.scan_with(hits, lambda i: {"synopsis": {"synopsisDesc": "Work on materials"}})
+        self.assertEqual([r["text"] for r in items], ["Work on materials"] * 20)
+        self.assertEqual(self.scan_with(hits, down), [])
+
+    def test_scattered_detail_failures_cost_only_their_own_calls(self):
+        def detail(i):
+            if i % 4 == 0:
+                raise OSError("502")
+            return None if i == 1 else {"synopsis": {"synopsisDesc": "Work on materials"}}
+        items = self.scan_with([self.hit(i) for i in range(40)], detail)
+        self.assertEqual((sum(bool(r["text"]) for r in items), self.summary["partly_failed_channels"]), (29, []))
+        self.scan_with([self.hit(i) for i in range(50, 60)], detail, limit=4)
+        self.assertIn("grants.gov: fetched details for 3 opportunities, 6 more are scored by title only (--detail-limit)", self.summary["log"])
+
 class ShownAgain(Base):
     ITEM = "<rss><channel><item><title>Materials call</title><link>http://x/1</link><description>{}</description><pubDate>{}</pubDate></item></channel></rss>"
+
+    def test_a_cut_answer_is_handed_over(self):
+        ch = channel("sam", "", handler="sam")
+        with mock.patch.object(scan, "_json", lambda *a, **k: {"totalRecords": 1500, "opportunitiesData": [dict(title="Office call", noticeId="n1")]}), \
+                mock.patch.object(scan.time, "sleep"), mock.patch.object(scan, "get_secret", lambda n: "k3y"):
+            _, summary, _ = self.run_scan(profile(ch))
+        self.assertIn("1500 notices, only 1000 read", summary["agent_checks"][0]["reason"])
 
     def test_all_channels_and_a_wide_window(self):
         prof = profile(channel("f", "/feed", handler="rss", frequency="weekly"))
