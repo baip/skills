@@ -24,7 +24,7 @@ Funding notices reach researchers through channels that overlap only partly: ass
 | `references/email-lists.md` | Which mailing lists to join for a given field, sign-up links, and how to record them. |
 | `references/foundations.md` | Private foundations, societies and company programs: why their calls slip through, the layers that catch them, sites that block scripts, adding a foundation, and checked catalogs of foundations and named programs. |
 | `references/email-sweep.md` | Reading newsletters and alerts through an email tool. |
-| `references/agents.md` | Running under any agent: what the work needs, Codex and OpenCode settings, a blocked network, connecting email, unattended runs. |
+| `references/agents.md` | Running under any agent: what the work needs, commands with a time limit, Codex and OpenCode settings, a blocked network, connecting email, unattended runs. |
 | `references/sources.md` | Source catalog with verification status. |
 | `references/institutions/*.md` | Verified channel blocks for specific institutions. |
 
@@ -34,7 +34,7 @@ The shared skill contains no personal data. Pass `--profile` in every command, s
 
 - `<skill-dir>` is the folder holding this `SKILL.md`. Run the script as `python3 <skill-dir>/scripts/scan.py` from any folder. In prose, `scan.py` means that command. scan.py never writes into the skill folder, so the folder may stay read-only.
 - `<profile>` is the user's profile, normally `~/.config/funding-monitor/profile.toml`.
-- The working folder, normally `~/funding-monitor` (create it with `mkdir -p` on first use), holds `out/` (scan output and digests) and `state.json` (which items were already shown and when each channel last ran). Use the same two paths for every run that should count as "the scan", interactive or scheduled, so runs agree on what is new. Under a sandboxed agent such as Codex, start the agent in this folder so it may write there. In a sandbox with no lasting files, use any scratch folder and no state.
+- The working folder, normally `~/funding-monitor` (create it with `mkdir -p` on first use), holds `out/` (scan output and digests) and `state.json` (which items were already shown and when each channel last ran). Use the same two paths for every run that should count as "the scan", interactive or scheduled, so runs agree on what is new. Under a sandboxed agent such as Codex, start the agent in this folder so it may write there.
 
 ## Pick the mode
 
@@ -48,13 +48,14 @@ The shared skill contains no personal data. Pass `--profile` in every command, s
 | a link, NOFO number, or "does this fit us?" | Triage |
 | "why do I keep missing calls?", "is my coverage complete?" | Audit |
 
-If a scan or plan is requested and no profile exists, or the profile still has `is_template = true`, start Setup and say why. In an unattended run, do not start Setup: write a note saying setup is needed into the working folder's `out/` and stop.
+If a scan or plan is requested and no profile exists, or the profile still has `is_template = true`, start Setup and say why. In an unattended run, do not start Setup: write a note saying setup is needed into the working folder's `out/` (`funding-note-<date>.md`) and stop.
 
 ## Before the first command
 
 This skill runs under any agent that can run shell commands. Its steps name capabilities (fetch a web page, search email, ask the user, send a file), not particular tools, so use whatever your agent calls them. Read `references/agents.md` first if any of these holds:
 
 - You are not running in a Claude app, or you are unsure you may use the network, write files or read email.
+- Your commands are cut off after less than 10 minutes, or your files do not last between sessions.
 - `python3 --version` is older than 3.11. scan.py then needs `tomli` or a newer Python through uv, and says so.
 - scan.py exits with status 2. Nothing could be reached, so the run says nothing about whether there is new funding.
 - The run is unattended: it was started by a schedule, cron, `codex exec` or `opencode run`, the prompt says it is a scheduled or weekly run, or there is no way to ask the user anything. Then run only Scan, follow "Unattended runs" in that file, and write the digest to a file. Never wait for an answer or an approval.
@@ -81,18 +82,22 @@ Follow `references/email-lists.md`: find what the user already receives (profile
 
 ## Scan
 
-1. Run the scanner:
+1. **First scan** (no state file and no earlier digest): add `--since-days 60`, in every part if you split it, unless the user named a period. Otherwise calls that opened earlier and are still open are never shown. Leave it out in scheduled runs that keep no files, because they would list the same two months every time.
+
+   **Later scans with a state file:** first find the `funding-scan-<date>` files in `out/` that are newer than the newest `funding-digest-<date>.md`, or all of them when there is no digest (in a live session, ask which ones the user has seen). Compare the dates in the names, then the file times, and in doubt take the file. They come from cron or from a session that ended early, and their items and channels count as shown. Add the items of their `.json` files to today's digest, and do the checks that their `.md` files list. Tell the user about each `funding-note` file newer than that digest, because it reports a run that failed. Then run the scanner:
 
    ```bash
    mkdir -p ~/funding-monitor && cd ~/funding-monitor
    python3 <skill-dir>/scripts/scan.py --profile <profile> scan --details --state ./state.json --out-dir ./out
    ```
 
-   The window defaults to `[schedule].window_days`. The state file hides items an earlier run already showed, honors per-channel frequencies, and widens a channel's window back to its last run so nothing falls between runs. When the user asks about a period ("anything this week?") rather than "what's new since last time", leave out `--state`, so the question neither hides items an earlier run showed nor changes what the next scheduled scan considers new. In a sandbox with no lasting files, leave out `--state` and compare against earlier digests in the conversation instead. Keys are read from the environment or `~/.config/funding-monitor/.env`.
+   A scan takes from one to ten minutes and writes nothing before it ends, so give the command a limit of at least 10 minutes or see "Long commands" in `references/agents.md`. After a run that was cut off, make sure that it has stopped, then run it again: the state file is unchanged.
+
+   The window defaults to `[schedule].window_days`. The state file hides items an earlier run already showed, honors per-channel frequencies, and widens a channel's window back to its last run (at most 90 days, and the run log says when that was not enough). For a question about a period ("anything this week?"), leave out `--state` and use `--out-dir ./out/period`, so that nothing changes for the next scan. In a sandbox with no lasting files, use any scratch folder, leave out `--state`, and compare with earlier digests in the conversation. Keys are read from the environment or `~/.config/funding-monitor/.env`.
 
    Check the exit status before reading anything:
    - **0:** finished. If the summary has `"state_saved": false`, the state path could not be written, so say in Coverage notes that items may repeat.
-   - **2:** no channel could be reached, usually because the agent's sandbox blocks the network. Do not write "nothing new". Ask for network access as `references/agents.md` describes and run it again. Unattended, write a digest that says only this.
+   - **2:** no channel could be reached, usually because the agent's sandbox blocks the network. Do not write "nothing new". Ask for network access as `references/agents.md` describes and run it again. Unattended, write `out/funding-note-<date>.md` that says only this.
    - **3:** the profile is unfinished (`is_template = true`). Start Setup, or unattended, write the note described above.
    - **1 or anything else:** the scan failed. Report the error. Never present a failed run as a quiet week.
 
@@ -100,17 +105,17 @@ Follow `references/email-lists.md`: find what the user already receives (profile
 
 2. Read what the scan wrote. The summary it prints names two `files` in `--out-dir`: a `.json` file with every item, its score, and its bucket, and a `.md` file with the same items sorted for a person. Neither is the digest, which you write in step 5. Read the JSON file. Review every "strong" and "possible" item and skim "low" and "filtered" titles for misses. The scorer is a recall-oriented pre-sort, and Grants.gov keyword search is fuzzy, so final relevance is your call. When fit depends on the solicitation text, fetch it.
 
-3. Sweep email for every enabled `email` and `alert` channel, following `references/email-sweep.md`. The sweep searches all mail and is not inbox-only. If you have no email tool, ask the user to connect their email provider, pointing to "Connecting email" in `references/agents.md`, and list those channels as not checked until they do.
+3. Sweep email for every enabled `email` and `alert` channel, following `references/email-sweep.md`, which also says how far back to search. The sweep searches all mail and is not inbox-only. If you have no email tool, ask the user to connect their email provider, pointing to "Connecting email" in `references/agents.md`, and list those channels as not checked until they do.
 
 4. Work through what scan.py handed over, and list reminders.
    - **`agent_checks`** (the agent's work, in live and unattended runs alike). Each entry has `id`, `url`, `covers`, `reason` and `kind`. Judge each page against its `covers` text and merge what you find into the digest like any other channel:
      - kind `read`: scan.py already read the page and saved its text at `path` (`size` characters), because without a state file it cannot tell what changed. Read that file; do not fetch the page again. For a large text, search it for the `covers` terms and deadline words instead of reading it whole.
-     - kind `browse`: scan.py could not get the real content (Playwright missing, the page came back as a JavaScript shell, rendering failed, the rendered page answered a bot-protection screen, no rows or links matched), or the channel sets `agent_check = "always"`, which hands it over on every run that checks the channel (the first run included, then as its `frequency` schedules) so you do what its `covers` asks (such as checking linked pages). Check the page with your own browser tool. If the entry also has `path`, scan.py already read the watched page: read that text instead of reopening it, then open what `covers` asks for beyond it (for example linked pages). Pages built by JavaScript need a few seconds (about 5) to render before the text is read (see `references/sources.md`). If you have no browser tool and the reason is that Playwright is not installed here, you may install Playwright and Chromium and run the scan again; for any other reason, list the page as not checked. Never treat a page shell as "no change". Follow links from the page to program and initiative detail pages where `covers` calls for it, since an open call can sit on a linked page without being shown on the main page. If a challenge screen appears instead of the content, report the check as a coverage gap in Coverage notes, never as no change.
+     - kind `browse`: scan.py could not get the real content (Playwright missing, the page came back as a JavaScript shell, rendering failed, the rendered page answered a bot-protection screen, no rows or links matched), or the channel sets `agent_check = "always"`, which hands it over on every run that checks the channel (the first run included, then as its `frequency` schedules) so you do what its `covers` asks (such as checking linked pages). Check the page with your own browser tool. If the entry also has `path`, scan.py already read the watched page: read that text instead of reopening it, then open what `covers` asks for beyond it (for example linked pages). Pages built by JavaScript need a few seconds (about 5) to render before the text is read (see `references/sources.md`). If you have no browser tool and the reason is that Playwright is not installed here, you may install Playwright and Chromium, run the scan again without `--state` and with `--out-dir ./out/period`, and take only these channels' results from it; for any other reason, list the page as not checked. Never treat a page shell as "no change". Follow links from the page to program and initiative detail pages where `covers` calls for it, since an open call can sit on a linked page without being shown on the main page. If a challenge screen appears instead of the content, report the check as a coverage gap in Coverage notes, never as no change.
    - **`user_checks`, `manual_reminders`, `blocked_channels` and `refused_channels`** (the user's own browser). List them with their links in the digest under "Check in your own browser". In a live session you may read a `check_in_browser` or blocked page with a browser tool that works in the user's own browser (a browser extension or browser-automation tool attached to the user's browser, for example Claude in Chrome), exactly as the user would check it. A `user_checks` entry is there because of a choice in the user's profile (robots.txt), so never get around it with your own tool. For a channel in `refused_channels`, offer the user to switch it to a browser check-in ("Sites this agent's network cannot reach" in `references/foundations.md`) and change the profile only on their yes.
    - A channel in `thin_channels` answered with too little text, so its last good snapshot was kept. When one also appears in `failing_channels` with kind `thin`, suggest `handler = "browser"` for it.
    - Unattended, read the `agent_checks` yourself and only list the rest (see "Unattended runs" in `references/agents.md`). Say clearly when a page could not be read.
 
-5. Merge (by Grants.gov id, SAM.gov notice id, opportunity number, or title) and write the digest below. In a live session, give it in your reply unless the user asks for a file. In an unattended run, write it to `out/funding-digest-<date>.md` in the working folder and give that path.
+5. Merge (by Grants.gov id, SAM.gov notice id, opportunity number, or title) and write the digest below. In a live session, give it in your reply. In an unattended run, give its path. When the scan used `--state`, or the run is unattended, save it as `out/funding-digest-<date>.md` in the working folder (`-2` for a second one that day), because the next scan uses that file to tell what the user has seen. Say in Coverage notes whether the email sweep was done.
 
 ### Digest format
 
@@ -163,17 +168,14 @@ Run `plan`, then compare against `references/sources.md` and the user's field. T
 
 scan.py runs only when something runs it. Options, in order of automation:
 
-- A server or always-on machine with cron:
+- A server or always-on machine with cron. This only gathers and pre-sorts. The email sweep and the judgment need an agent session, which also does the first scan and turns the files that cron left into a digest (Scan step 1):
 
   ```bash
-  0 7 * * 1  cd ~/funding-monitor && python3 <skill-dir>/scripts/scan.py --profile <profile> \
-    scan --details --state ./state.json --out-dir ./out
+  0 7 * * 1  cd ~/funding-monitor && python3 <skill-dir>/scripts/scan.py --profile <profile> scan --details --state ./state.json --out-dir ./out
   ```
 
 - A scheduled task in an agent app that supports them, or a non-interactive agent run from cron (`codex exec`, `opencode run`), pointed at this skill. Follow "Unattended runs" in `references/agents.md`.
 - By hand: ask your agent to "run my funding scan" on the cadence in the profile.
-
-The script gathers and pre-sorts. The email sweep and judgment steps need an agent session (Claude, Codex, OpenCode or another), because they read email and decide fit.
 
 ## Rules
 

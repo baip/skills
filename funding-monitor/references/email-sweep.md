@@ -12,11 +12,11 @@ The sweep is read-only. Never reply, forward, label, archive, mark read, or dele
 
 This sweep searches all mail. Do not add `in:inbox` or any other inbox-only restriction. Saved-search alerts such as Simpler.Grants.gov alerts are typically filtered out of the inbox, so an inbox-only sweep misses them.
 
-Build the sender list from the enabled email and alert channels. A sender entry can be a full address or a bare domain (for example `nsf.gov`), and both work inside Gmail's `from:(...)` operator.
+Build the sender list from the enabled email and alert channels in the profile (`scan.py plan` lists them). A sender entry can be a full address or a bare domain (for example `nsf.gov`), and both work inside Gmail's `from:(...)` operator.
 
 If the profile has `[email_sweep] labels`, also search each label for the scan window (`label:<name>`). Use the label's name with `/` and spaces replaced by `-`, in lowercase, for example `label:umass-funding` for "UMass/Funding". In testing on 2026-10-10, queries using label IDs such as `label:Label_330` returned nothing, while label names worked. Labels catch mail from senders nobody has listed yet. When a label search turns up a new sender with funding content, suggest adding it as a channel.
 
-Build the sender list from the enabled email and alert channels in the profile (`scan.py plan` lists them). Use the scan window, normally `newer_than:8d`.
+Search back to the newest digest in `out/` whose Coverage notes say that email was swept, plus one day, and at least the scan window. The queries below use `newer_than:8d`: raise the number after a longer gap, because a message is the only trace of what a list sent.
 
 1. Subscribed senders, Gmail syntax (adapt operators for other providers):
 

@@ -1579,8 +1579,13 @@ def load_state(p: Path | None) -> dict:
     return {"seen": {}, "last_run": {}}
 
 
+# Days after which a channel is due again. A weekly scan is sometimes run a few hours early, and
+# four weekly scans make a month.
+EVERY = {"daily": 1, "weekly": 6, "biweekly": 13, "monthly": 27}
+
+
 def due(ch: dict, state: dict) -> bool:
-    every = {"each scan": 0, "daily": 1, "weekly": 7, "biweekly": 14, "monthly": 30}.get(ch.get("frequency", "each scan"), 0)
+    every = EVERY.get(ch.get("frequency"), 0)
     last = state.get("last_run", {}).get(ch["id"])
     return not last or (_today() - dt.date.fromisoformat(last)).days >= every
 
@@ -1787,7 +1792,7 @@ def cmd_scan(prof: dict, args) -> int:
             else:
                 manual.append(ch)
             continue
-        if args.state and not due(ch, state):
+        if args.state and not args.all_channels and not due(ch, state):
             ctx["log"].append(f"{ch['id']}: not due (frequency {ch.get('frequency')})")
             continue
         n0 = len(ctx["log"])
@@ -1796,10 +1801,11 @@ def cmd_scan(prof: dict, args) -> int:
         ctx["since_days"] = args.since_days
         last = state.get("last_run", {}).get(ch["id"]) if args.state else None
         if last:
-            gap = min((_today() - dt.date.fromisoformat(last)).days + 1, 60)
+            gap = (_today() - dt.date.fromisoformat(last)).days + 1
             if gap > args.since_days:
-                ctx["since_days"] = gap
-                ctx["log"].append(f"{ch['id']}: window widened to {gap} days, back to its last run on {last}")
+                ctx["since_days"] = max(args.since_days, min(gap, 90))
+                ctx["log"].append(f"{ch['id']}: window widened to {gap} days, back to {last}" if gap <= 90 else
+                                  f"{ch['id']}: last fully read on {last}, but the window is {ctx['since_days']} days, so anything older was not read")
         got = h(ch, prof, ctx)
         ctx["since_days"] = args.since_days
         items += got
@@ -2000,6 +2006,7 @@ def main() -> int:
     ps.add_argument("--details", action="store_true")
     ps.add_argument("--detail-limit", type=int, default=150)
     ps.add_argument("--include-seen", action="store_true")
+    ps.add_argument("--all-channels", action="store_true", help="also scan the channels that are not due yet")
     ps.add_argument("--out-dir", type=Path, default=Path("."))
     args = ap.parse_args()
     if args.cmd == "init":

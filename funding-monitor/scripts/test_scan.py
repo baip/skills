@@ -434,6 +434,49 @@ class Robustness(Base):
         self.assertIn("Dates \u2013 2027", next((self.dir / "o").glob("*.md")).read_text(encoding="utf-8"))
 
 
+class Windows(Base):
+    """How far back a run looks, and what a run that failed leaves for the next one."""
+    DATED = ("<rss><channel>" + "".join(f"<item><title>Materials call {d}</title><link>http://x/{d}</link><pubDate>{d}</pubDate></item>"
+             for d in ("2027-01-09", "2026-12-28", "2026-10-01")) + "</channel></rss>")
+
+    def titles(self, last_run=None, status=200, today=TODAY, **kw):
+        scan._today = lambda: today
+        PAGES["/feed"] = (status, self.DATED)
+        if last_run:
+            (self.dir / "state.json").write_text(json.dumps({"seen": {}, "last_run": {"f": last_run}}))
+        _, self.summary, items = self.run_scan(profile(channel("f", "/feed", handler="rss", **kw)))
+        return sorted(r["title"][-10:] for r in items)
+
+    def test_window_reaches_back_to_the_last_run(self):
+        self.assertEqual(self.titles(), ["2027-01-09"])
+        self.assertEqual(self.titles("2026-12-27"), ["2026-12-28", "2027-01-09"])
+        self.assertIn("f: window widened to 15 days, back to 2026-12-27", self.summary["log"])
+
+    def test_window_is_capped_and_says_so(self):
+        self.assertEqual(self.titles("2026-09-15"), ["2026-12-28", "2027-01-09"])
+        self.assertIn("f: last fully read on 2026-09-15, but the window is 90 days, so anything older was not read", self.summary["log"])
+
+    def test_due_allows_an_early_scan(self):
+        for frequency, last, expected in (("weekly", 6, True), ("weekly", 5, False), ("biweekly", 13, True),
+                                          ("monthly", 28, True), ("monthly", 21, False), ("daily", 0, False), ("each scan", 0, True)):
+            state = {"last_run": {"c": (TODAY - dt.timedelta(days=last)).isoformat()}}
+            self.assertEqual(scan.due({"id": "c", "frequency": frequency}, state), expected, (frequency, last))
+
+    def test_months_limit_a_reminder(self):
+        for months, expected in (([1, 2], ["m"]), ([6], [])):
+            m = {"id": "m", "name": "m", "means": "manual", "url": "http://x", "months": months}
+            self.assertEqual([r["id"] for r in self.run_scan(profile(m))[1]["manual_reminders"]], expected)
+
+class ShownAgain(Base):
+    ITEM = "<rss><channel><item><title>Materials call</title><link>http://x/1</link><description>{}</description><pubDate>{}</pubDate></item></channel></rss>"
+
+    def test_all_channels_and_a_wide_window(self):
+        prof = profile(channel("f", "/feed", handler="rss", frequency="weekly"))
+        PAGES["/feed"] = (200, "<rss><channel></channel></rss>")
+        self.run_scan(prof)
+        PAGES["/feed"] = (200, self.ITEM.format("Open", "Tue, 01 Dec 2026 10:00:00 GMT"))
+        self.assertEqual([len(self.run_scan(prof, days=60, all_channels=a)[2]) for a in (False, True)], [0, 1])
+
 class PlanAndCheck(Base):
     def test_check_reports_text_not_state(self):
         PAGES["/p"] = (200, page("Prog", FILLER))

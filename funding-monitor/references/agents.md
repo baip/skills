@@ -7,10 +7,11 @@ Read this before the first command on an agent other than the Claude apps, when 
 1. **Python 3.11 or newer**, or Python 3.8 to 3.10 with the `tomli` package. Run `python3 --version` first. On an older Python, either run `python3 -m pip install --user tomli` or run the script through uv: `uv run --python 3.11 <skill-dir>/scripts/scan.py ...`. scan.py prints these two remedies itself when it cannot start.
 2. **Outbound HTTPS** from the process that runs scan.py, to the funding sites in the profile (Grants.gov, NSF, NIH, SAM.gov, DOE, DARPA, the institution's pages).
 3. **Writing files** in the working folder (normally `~/funding-monitor`, holding `out/` and `state.json`), and in `~/.config/funding-monitor/` only when the profile is created or the user asks to change it. See "Paths used in commands" in SKILL.md.
-4. **Reading the optional keys** (see "Keys" below and `references/api-keys.md`).
-5. **Optional:** Playwright and its Chromium for `browser` channels. Without them, scan.py hands those channels to the agent (`agent_checks`, kind `browse`), and the agent checks each page with its own browser tool (Scan step 4 in SKILL.md).
-6. **An email tool** for the email sweep (see "Connecting email").
-7. **Fetching a web page** for triage and manual channels.
+4. **Time.** A scan takes from one to ten minutes (see "Long commands").
+5. **Reading the optional keys** (see "Keys" below and `references/api-keys.md`).
+6. **Optional:** Playwright and its Chromium for `browser` channels. Without them, scan.py hands those channels to the agent (`agent_checks`, kind `browse`), and the agent checks each page with its own browser tool (Scan step 4 in SKILL.md).
+7. **An email tool** for the email sweep (see "Connecting email").
+8. **Fetching a web page** for triage and manual channels.
 
 ## Capabilities by what they do
 
@@ -20,12 +21,31 @@ This skill names capabilities, not tools. Use whatever your agent calls them.
 |---|---|---|
 | Fetch a web page | the agent's web-fetch tool, or `curl -sL <url>` in the shell | list the channel as not checked in Coverage notes |
 | Search and read email | an email MCP (Model Context Protocol) server or app connector | ask the user to connect their email provider (below), and meanwhile list email channels as not checked |
+| Run a command for 10 minutes | the command tool's own time limit, or its background option | see "Long commands" |
+| Keep files between sessions | the working folder | leave out `--state` and compare with earlier digests in the conversation. Scans then cannot tell what the user has seen, or reach back over a missed week by themselves, so pass `--since-days` after a gap |
 | Memory | a memory tool or memory server | draft keywords from the user's faculty page or papers instead, and treat the profile as the only durable record |
 | Ask the user | the agent's prompt or question tool, or plain text | in an unattended run, follow "Unattended runs" |
 | Send a file | the agent's attachment or file-sending tool | give the file's full path |
 | Drive a browser (agent's own) | Playwright through scan.py for JavaScript pages that embed no readable data (`embedded_json` is tried first); the agent's own browser tool for `agent_checks` of kind `browse` | list the page as not checked in Coverage notes |
 | Drive a browser (user's own) | a browser tool in the user's own browser for `check_in_browser` and blocked pages, never for `user_checks` | the page is listed under "Check in your own browser" with its link |
 | Schedule a reminder | the agent's scheduled tasks, routines or reminders, or cron on the user's machine | give the user the date each blocked channel's reminder should start, a month before its window opens, so they can set their own ("2a" in `references/setup.md`) |
+
+## Long commands
+
+scan.py writes its files only when it ends. An ordinary weekly scan takes one to three minutes, and a first scan of 60 days or one that meets slow sites can take ten. Use the first of these that your agent allows:
+
+1. Set the command's time limit to at least 10 minutes.
+2. Run it in the background, with your agent's own option or in the shell, and look every minute until `out/run.exit` exists:
+
+   ```bash
+   mkdir -p ~/funding-monitor/out && cd ~/funding-monitor && rm -f out/run.exit
+   nohup sh -c 'python3 <skill-dir>/scripts/scan.py --profile <profile> scan --details --state ./state.json --out-dir ./out > out/run.log 2> out/run.err; echo $? > out/run.exit' > /dev/null 2>&1 &
+   ```
+
+   It then holds the exit status, `out/run.log` the summary, and `out/run.err` any error. If it is not there after 15 minutes, your agent may end background work together with the command. Make sure that the scan is no longer running, and go on with 3. In an unattended run nobody can approve `mkdir`, `rm`, `nohup`, and `sh`, so have the user allow them beforehand, or use 1 or 3.
+3. Make the scan shorter. `--detail-limit 40` reads the synopsis of only the 40 best Grants.gov matches, and the others are scored by title. If that is not enough, make copies of the profile that each hold some of the channels, run them one after another with the same `--state` and `--out-dir`, and write one digest from all of their files.
+
+For the first scan, add `--since-days 60` to the command, and to that of every part when you split the profile.
 
 ## Telling a blocked network from a quiet week
 
@@ -154,10 +174,10 @@ A scheduled or non-interactive run (cron, `codex exec`, `opencode run`, a schedu
 
 - Treat a run as unattended when a schedule, cron, `codex exec` or `opencode run` started it, when the prompt says it is scheduled or weekly, or when there is no way to ask the user. Then never wait for an answer or an approval.
 - Run only Scan. Setup, Add or change a channel and Join email lists need the user's confirmation, so never run them unattended. Steps that say "ask the user" become a line in Coverage notes.
-- Run from the working folder with the usual paths: `--state ./state.json --out-dir ./out`.
-- Require an existing profile with `is_template = false`. Exit status 3 means the profile is unfinished. Exit status 1 with "No profile found" or "No profile at <path>" on standard error means there is none. In these cases write `out/funding-digest-<date>.md` saying that setup is needed (or, for the second message, that the path may be mistyped), and stop.
+- Run from the working folder with the usual paths: `--state ./state.json --out-dir ./out`. Start the agent in that folder and leave out the `mkdir` line of Scan step 1 when only `python3` is allowed without asking. scan.py creates `out/` itself.
+- Require an existing profile with `is_template = false`. Exit status 3 means the profile is unfinished. Exit status 1 with "No profile found" or "No profile at <path>" on standard error means there is none. In these cases write `out/funding-note-<date>.md` saying that setup is needed (or, for the second message, that the path may be mistyped), and stop. A note is not a digest: the next run must still see what this one could not deliver.
 - Write the digest to `out/funding-digest-<date>.md` and end by giving its path. A reply alone may never be read. scan.py's own `funding-scan-<date>.md` is its sorted list, not the digest.
-- If scan.py exits with status 2, the digest says the network was blocked, and nothing else. Any other failure, including status 1 without a "No profile" message, is a failed scan: the digest reports the error, quoting scan.py's last lines of standard error, and never calls the week quiet.
+- If scan.py exits with status 2, write a `funding-note-<date>.md` that says the network was blocked, and nothing else. Any other failure, including status 1 without a "No profile" message, is a failed scan: the note reports the error, quoting scan.py's last lines of standard error, and never calls the week quiet. End by giving the note's path, as for a digest.
 - If `out/` itself cannot be written, put the whole digest in your final message instead, and say why.
 - If there is no email tool, list the email and alert channels as not checked. Do not try to connect one.
 - Do not change the profile, memory, subscriptions or keys. Put suggested changes in the digest for the user to approve.
