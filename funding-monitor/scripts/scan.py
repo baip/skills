@@ -188,7 +188,8 @@ def load_credential_specs() -> list[dict]:
 # different hosts fail with nothing reached, every request fails fast. A host that this agent's own
 # network refuses (its proxy answers the tunnel request with 403, for example) is recorded apart,
 # because the site itself may be up: the user can still check it in their own browser.
-_NET = {"any_success": False, "down_hosts": set(), "refused_hosts": {}, "misses": {}, "chain_completed": set()}
+_NET = {"any_success": False, "down_hosts": set(), "refused_hosts": {}, "misses": {}, "chain_completed": set(),
+        "hinted": set()}
 _REFUSAL_RX = re.compile(r"Tunnel connection failed: (403|405|407|451)\b")
 REFUSED_NOTE = "refused by this agent's network"
 
@@ -354,6 +355,15 @@ def _complete_chain(host: str) -> bool:
     return _TLS_CTX[host] is not None
 
 
+# An outbound proxy that opens the TLS connection itself can meet the same incomplete chain. Some
+# proxies then close the connection without an answer, so there is no certificate error here and the
+# repair above never starts. Many other faults end a connection this way too, so the message only
+# names the possibility and where to find the test for it.
+_NO_ANSWER = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ssl.SSLEOFError, ssl.SSLZeroReturnError)
+PROXY_HINT = ("The proxy may have rejected an incomplete certificate chain. "
+              "To confirm, see references/channels.md")
+
+
 def _tld(host: str) -> str:
     """The last part of a host name. When three hosts give no answer, the network counts as down only for
     hosts with the same endings, because .gov sites, for example, can refuse a whole address range."""
@@ -372,7 +382,8 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
     if host in _NET["refused_hosts"]:
         raise _refusal(host)
     if host in _NET["down_hosts"]:
-        raise urllib.error.URLError(f"{host} could not be reached earlier in this run")
+        raise urllib.error.URLError(f"{host} could not be reached earlier in this run"
+                                    + (f". {PROXY_HINT}" if host in _NET["hinted"] else ""))
     unreached = _NET["down_hosts"] | set(_NET["misses"])
     if not _NET["any_success"] and len(unreached) >= 3 and _tld(host) in {_tld(h) for h in unreached}:
         raise urllib.error.URLError("network unreachable: no host could be reached in this run")
@@ -383,8 +394,10 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
         # Each try needs a new Request. urllib changes the one it sends through a proxy, and used a third
         # time it goes to port 80 of the site, unencrypted, with any API key in it.
         req = urllib.request.Request(url, data=body, headers=hdrs, method="POST" if body else "GET")
+        answered = False
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=_TLS_CTX.get(host)) as r:
+                answered = True
                 out = r.read()
             _NET["any_success"] = True
             who = _blocked_by(out)
@@ -422,10 +435,19 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
                 break  # nothing has worked yet: likely a blocked network, so do not wait
         if attempt < attempts - 1:
             time.sleep(2 * (attempt + 1))
+    why = getattr(last, "reason", last)
+    # When several hosts failed and none answered, the network itself is the likely cause: no hint.
+    hint = (isinstance(why, _NO_ANSWER) and not answered and url.lower().startswith("https:")
+            and req.host != host  # urllib puts the proxy's address here when it used one
+            and (_NET["any_success"] or not unreached - {host}))
     # Mark a host down only after all three tries failed, and never because of a side request
     # such as robots.txt, so one failed request does not take a site offline for the run.
     if mark_down and max(tries, _NET["misses"].get(host, 0)) >= 3 and not isinstance(last, urllib.error.HTTPError):
         _NET["down_hosts"].add(host)
+        if hint:
+            _NET["hinted"].add(host)
+    if hint:
+        raise urllib.error.URLError(f"{why}. {PROXY_HINT}") from last
     raise last  # type: ignore[misc]
 
 
@@ -1598,7 +1620,7 @@ def _embedded_records(ch: dict, ctx: dict) -> list[dict] | None:
     try:
         page = _request(url, timeout=int(ch.get("timeout_s", 120))).decode("utf-8", "replace")
     except Exception as e:  # noqa: BLE001
-        ctx["log"].append(f"{ch['id']}: page fetch for embedded data failed: {str(e)[:160]}")
+        ctx["log"].append(f"{ch['id']}: page fetch for embedded data failed: {str(e)[:240]}")
         return None
     m = re.search(r"\b" + re.escape(var) + r"\s*=\s*(?=[\[{])", page)
     if not m:
@@ -2037,7 +2059,7 @@ def probe_blocked(ch: dict) -> str:
     except urllib.error.HTTPError as e:
         return f"STILL BLOCKED or unavailable (HTTP {e.code}). Keep the reminder"
     except Exception as e:  # noqa: BLE001
-        return f"NOT REACHED ({str(e)[:120]}). Keep the reminder and try again later"
+        return f"NOT REACHED ({str(e)[:240]}). Keep the reminder and try again later"
     return (f"REACHABLE NOW ({len(body)} bytes, no challenge page). The block may have lifted: "
             "restore an automated route (references/foundations.md, \"Adding a foundation\") and run check on it")
 
@@ -2466,8 +2488,9 @@ def cmd_scan(prof: dict, args) -> int:
             # Count failed scans in a row, so a channel that keeps failing is raised with the user
             # while it is still retried every run.
             f = state.get("failures", {}).get(ch["id"]) or {"count": 0, "since": today}
+            errors = [m for m in reversed(new_log) if _FAIL_RX.search(m)]
             streaks[ch["id"]] = dict(f, count=f["count"] + 1, last=today, kind=kind,
-                                     error=next((m for m in reversed(new_log) if _FAIL_RX.search(m)), "")[:300])
+                                     error=next((m for m in errors if PROXY_HINT in m), (errors or [""])[0])[:300])
         elif ch["id"] not in ctx.get("partial", ()):
             ran_ok.append(ch["id"])
 

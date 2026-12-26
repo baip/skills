@@ -107,7 +107,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         scan._today = lambda: TODAY
         scan._now = lambda: dt.datetime(2027, 1, 10, 9, 0, 0)
-        scan._NET.update(any_success=False, down_hosts=set(), refused_hosts={}, chain_completed=set(), misses={})
+        scan._NET.update(any_success=False, down_hosts=set(), refused_hosts={}, chain_completed=set(), misses={}, hinted=set())
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         PAGES.clear()
@@ -1829,6 +1829,76 @@ class ProxyWithoutAnswer(Base):
         with self.proxied("handshake") as proxy:
             self.error()
         self.assertEqual(proxy.asked, ["CONNECT site.example:443"] * 3)
+
+    def test_every_way_to_end_without_an_answer_gets_the_hint(self):
+        for at in ("connect", "handshake", "request"):
+            for up, tries in ((False, 1), (True, 3)):
+                scan._NET.update(any_success=up, down_hosts=set(), misses={}, hinted=set())
+                with self.proxied(at) as proxy:
+                    self.assertIn(scan.PROXY_HINT, str(self.error()), at)
+                    self.assertEqual(len(proxy.asked), tries)  # as many tries as before
+        for i, fault in enumerate((ConnectionAbortedError(10053, "aborted"), BrokenPipeError(32, "Broken pipe"),
+                                   scan.ssl.SSLZeroReturnError(6, "TLS/SSL connection has been closed"))):
+            with self.proxied(), mock.patch.object(scan.http.client.HTTPSConnection, "connect", side_effect=fault):
+                self.assertIn(scan.PROXY_HINT, str(self.error(f"https://h{i}.example/")))
+
+    def test_no_hint_without_a_proxy_or_for_another_fault(self):
+        dropped = scan.http.client.RemoteDisconnected("Remote end closed connection without response")
+        scan._NET["any_success"] = True
+        with self.proxied(no_proxy="site.example") as proxy, \
+                mock.patch.object(scan.http.client.HTTPSConnection, "connect", side_effect=dropped):
+            self.assertNotIn(scan.PROXY_HINT, str(self.error()))
+            self.assertEqual(proxy.asked, [])
+        with self.proxied("connect", scheme="http") as proxy:
+            self.assertNotIn(scan.PROXY_HINT, str(self.error("http://plain.example/feed")))
+            self.assertEqual(len(proxy.asked), 3)
+        for i, fault in enumerate((TimeoutError("timed out"), ConnectionRefusedError(111, "Connection refused"),
+                                   OSError("Tunnel connection failed: 502 Bad Gateway"))):
+            with self.proxied(), mock.patch.object(scan.http.client.HTTPSConnection, "connect", side_effect=fault):
+                self.assertNotIn(scan.PROXY_HINT, str(self.error(f"https://h{i}.example/")))
+
+    def test_no_hint_once_an_answer_has_started(self):
+        def opened(req, **kw):
+            req.set_proxy("127.0.0.1:1", "http")
+            return mock.MagicMock(**{"__enter__.return_value.read.side_effect": ConnectionResetError(104, "reset")})
+        scan._NET["any_success"] = True
+        with mock.patch.object(scan.urllib.request, "urlopen", opened), mock.patch.object(scan.time, "sleep"):
+            self.assertNotIn(scan.PROXY_HINT, str(self.error()))
+
+    def test_scan_reports_the_hint_wherever_the_failure_shows(self):
+        PAGES["/up"] = (200, page("Up", FILLER))
+        embedded = dict(channel("e", "", handler="browser", embedded_json="rows"), url="https://embedded.example/a")
+        prof = profile(channel("up", "/up"), *(dict(channel(c, "", handler="rss"), url=f"{self.URL}/{c}") for c in "ab"),
+                       embedded, alert_after_failed_scans=1)
+
+        def rendered(ch, prof, ctx):  # the browser fallback fails after the embedded data did
+            got = scan._embedded_records(ch, ctx)
+            ctx["log"].append(f"{ch['id']}: rendering failed: net::ERR_EMPTY_RESPONSE")
+            return got or []
+        with self.proxied("handshake", no_proxy="127.0.0.1") as proxy, mock.patch.dict(scan.HANDLERS, browser=rendered):
+            _, summary, _ = self.run_scan(prof)
+        self.assertEqual(len(proxy.asked), 3 + 3)  # three tries for each host, and none for b
+        self.assertEqual(summary["failed_channels"], ["a", "b", "e"])
+        self.assertEqual([(f["id"], f["kind"]) for f in summary["failing_channels"]], [(c, "error") for c in "abe"])
+        for f in summary["failing_channels"]:
+            self.assertIn(scan.PROXY_HINT, f["error"])
+        self.assertEqual(self.md.count(scan.PROXY_HINT), 3)
+
+    def test_a_proxy_that_drops_everything_is_a_dead_network(self):
+        chans = [dict(channel(f"c{i}", "", handler="rss"), url=f"https://h{i}.example/") for i in range(5)]
+        with self.proxied():
+            code, summary, _ = self.run_scan(profile(*chans))
+        self.assertEqual((code, summary["network_down"], len(summary["failed_channels"])), (2, True, 5))
+        self.assertEqual(sum(scan.PROXY_HINT in m for m in summary["log"]), 1)  # only while one host has failed
+
+    def test_check_and_the_blocked_check_show_the_hint(self):
+        prof = profile(dict(channel("a", "", handler="rss"), url=self.URL),
+                       {"id": "m", "name": "m", "means": "manual", "check_in_browser": True, "url": self.URL})
+        for cid in "am":
+            buf = io.StringIO()
+            with self.proxied("handshake"), contextlib.redirect_stdout(buf):
+                scan.cmd_check(prof, argparse.Namespace(channel=cid, blocked=False))
+            self.assertIn(scan.PROXY_HINT, buf.getvalue())
 
 
 class Markers(unittest.TestCase):
