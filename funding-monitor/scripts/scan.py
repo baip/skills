@@ -207,6 +207,11 @@ _BLOCK_MARKERS = [
     ("Akamai access denial", re.compile(rb"<title>Access Denied</title>[\s\S]{0,800}(errors\.edgesuite\.net|Reference&#32;&#35;|Reference \d)", re.I)),
 ]
 _INCAPSULA_SMALL = re.compile(rb"_Incapsula_Resource", re.I)  # a challenge only in a small body
+# The "One moment, please..." page names no vendor, so it is reported by its title. Its script and
+# ids change with every visit. A normal page can have this title or quote this sentence, so the title,
+# the sentence as the whole text of an element, and the absence of any link must all hold.
+_ONE_MOMENT = (re.compile(rb"<html\b", re.I), re.compile(rb"<title>\s*One moment, please\.\.\.\s*</title>", re.I),
+               re.compile(rb">\s*Please wait while your request is being verified\.\.\.\s*<", re.I))
 
 
 class BlockedError(urllib.error.URLError):
@@ -266,6 +271,8 @@ def _blocked_by(body: bytes) -> str:
             return name
     if len(body) < 10_000 and _INCAPSULA_SMALL.search(body):
         return "Imperva Incapsula challenge"
+    if all(rx.search(body) for rx in _ONE_MOMENT) and not re.search(rb"<a\s", body, re.I):
+        return '"One moment, please..." verification page'
     return ""
 
 

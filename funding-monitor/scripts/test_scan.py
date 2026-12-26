@@ -37,6 +37,26 @@ def page(title, body):
     return f"<html><head><title>{title}</title></head><body><main>{body}</main></body></html>"
 
 
+def one_moment(token="Ab12"):
+    """The parts of a "One moment, please..." verification page that matter. Token stands for what changes per visit."""
+    return (f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf8">
+  <script nonce="{token}==">setTimeout(function(){{ window.location.reload(); }}, 5000);</script>
+  <title>One moment, please...</title>
+</head>
+<body>
+  <div class="throbber"><svg width="90px"><title>Loader</title></svg></div>
+  <div id="text">
+        Please wait while your request is being verified...
+  </div>
+  <div id="{token}"></div>
+  <script nonce="{token}==">if (1 && 2) {{ var a = "{token}"; }}</script>
+</body>
+</html>""")
+
+
 PAGES = {}   # path -> (status, body); tests change these between runs
 ROBOTS = "User-agent: *\nDisallow: /private\n"
 
@@ -1767,6 +1787,15 @@ class Markers(unittest.TestCase):
         self.assertEqual(scan._blocked_by(large), "")
         self.assertEqual(scan._blocked_by(b"<p>Incapsula incident ID: 123</p>"), "Imperva Incapsula challenge")
 
+    def test_one_moment_page_is_told_from_normal_pages(self):
+        for token in ("Ab12", "Zz98"):
+            self.assertEqual(scan._blocked_by(one_moment(token).encode()), '"One moment, please..." verification page')
+        title, text = "One moment, please...", "Please wait while your request is being verified..."
+        for normal in (page(title, FILLER), page(title, f"<p>{text}</p><p><a href='/next'>Continue</a></p>"),
+                       page(title, f"<p>Some sites say: {text}</p>"), page("Help", f"<p>{text}</p>"),
+                       f"<rss><channel><item><title>{title}</title><description>{text}</description></item></channel></rss>"):
+            self.assertEqual(scan._blocked_by(normal.encode()), "", normal)
+
 
 class ScriptedBlocks(Base):
     def test_page_with_detection_script_is_watched(self):
@@ -1780,6 +1809,17 @@ class ScriptedBlocks(Base):
         _, summary, _ = self.run_scan(profile(channel("c", "/c")))
         self.assertEqual(summary["blocked_channels"], ["c"])
         self.assertEqual(summary["failed_channels"], ["c"])
+
+    def test_one_moment_page_is_blocked_wherever_it_arrives(self):
+        for status in (200, 403, 503):
+            PAGES["/c"] = (status, one_moment())
+            for handler in ("rss", "web", "page", "sitemap"):
+                scan._NET.update(any_success=False, down_hosts=set())
+                with mock.patch.object(scan.time, "sleep"):
+                    _, summary, items = self.run_scan(profile(channel("c", "/c", handler=handler)), state=False)
+                self.assertEqual((items, summary["blocked_channels"], summary["failed_channels"]), ([], ["c"], ["c"]))
+                self.assertIn('blocked by bot protection ("One moment, please..." verification page)', "".join(summary["log"]))
+                self.assertNotIn("unparseable", "".join(summary["log"]))
 
 
 FAKE = {}  # channel id -> "challenge", "ok" or "fail": what the fake handler does on its next run
@@ -1956,6 +1996,12 @@ class Rendered(Base):
             self.assertFalse(any("blocked by bot protection" in m for m in summary["log"]))
         self.assertEqual(self.state()["last_run"]["c"], TODAY.isoformat())
         self.assertEqual([(f["id"], f["kind"]) for f in summary["failing_channels"]], [("c", "challenge")])
+
+    def test_rendered_one_moment_page_is_handed_off(self):
+        PAGES["/o"] = (200, one_moment())
+        _, summary, _ = self.run_scan(profile(channel("o", "/o", handler="browser", wait_ms=0)))
+        self.assertEqual(summary["failed_channels"], [])
+        self.assertIn("verification page", summary["agent_checks"][0]["reason"])
 
     def test_rendered_akamai_403_is_handed_off(self):
         PAGES["/a"] = (403, "<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD><BODY><H1>Access Denied</H1>"
