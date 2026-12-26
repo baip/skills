@@ -1766,6 +1766,71 @@ class PlanAndCheck(Base):
         self.assertIn("Page watches with no covers text", buf.getvalue())
 
 
+class DroppingProxy:
+    """A local proxy that ends every HTTPS connection without an answer, at one of three moments: before it
+    answers the CONNECT request ("connect"), in the TLS handshake ("handshake"), or after it ("request")."""
+    def __init__(self, at):
+        self.at, self.asked = at, []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn = self.sock.accept()[0]
+            except OSError:
+                return
+            with contextlib.suppress(OSError), conn:
+                conn.settimeout(5)
+                self.asked.append(self.read_head(conn).split(b" HTTP/")[0].decode())
+                if self.at != "connect":
+                    conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                    conn.recv(65536) if self.at == "handshake" else self.read_head(conn)
+
+    @staticmethod
+    def read_head(conn):
+        head = b""
+        while b"\r\n\r\n" not in head:
+            more = conn.recv(65536)
+            if not more:
+                break
+            head += more
+        return head
+
+
+class ProxyWithoutAnswer(Base):
+    """HTTPS requests through a proxy that ends the connection without an answer."""
+    URL = "https://site.example/feed"
+
+    @contextlib.contextmanager
+    def proxied(self, at="request", scheme="https", no_proxy=""):
+        proxy = DroppingProxy(at)
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env.update({f"{scheme}_proxy": proxy.url, "no_proxy": no_proxy})
+        # After the handshake a test would need a certificate and its key, so there the "TLS" is plain text.
+        plain = mock.patch.object(scan.http.client.HTTPSConnection, "connect", scan.http.client.HTTPConnection.connect)
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(scan.urllib.request, "_opener", None), \
+                mock.patch.object(scan.time, "sleep"), plain if at == "request" else contextlib.nullcontext():
+            try:
+                yield proxy
+            finally:
+                proxy.sock.close()
+
+    def error(self, url=URL):
+        with self.assertRaises(OSError) as caught:
+            scan._request(url)
+        return caught.exception
+
+    def test_every_try_asks_for_the_encrypted_port(self):
+        scan._NET["any_success"] = True
+        with self.proxied("handshake") as proxy:
+            self.error()
+        self.assertEqual(proxy.asked, ["CONNECT site.example:443"] * 3)
+
+
 class Markers(unittest.TestCase):
     def test_cloudflare_detection_script_is_not_a_challenge(self):
         body = page("Moore Foundation", FILLER + '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>')

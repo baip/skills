@@ -376,11 +376,13 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
     unreached = _NET["down_hosts"] | set(_NET["misses"])
     if not _NET["any_success"] and len(unreached) >= 3 and _tld(host) in {_tld(h) for h in unreached}:
         raise urllib.error.URLError("network unreachable: no host could be reached in this run")
-    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST" if body else "GET")
     last = None
     tries = 0
     for attempt in range(attempts):
         tries += 1
+        # Each try needs a new Request. urllib changes the one it sends through a proxy, and used a third
+        # time it goes to port 80 of the site, unencrypted, with any API key in it.
+        req = urllib.request.Request(url, data=body, headers=hdrs, method="POST" if body else "GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=_TLS_CTX.get(host)) as r:
                 out = r.read()
