@@ -44,6 +44,15 @@ class InitWiki(unittest.TestCase):
     def test_create(self):
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertNotIn("i/crlf", self.git("ls-files", "--eol"))
+        readme = (self.wiki / "tools" / "README.md").read_text(encoding="utf-8")
+        commands = re.findall(r'`python3 (?:-I )?"([^"]+)"', readme)
+        self.assertEqual(len(commands), 4)
+        for path in commands:
+            self.assertTrue(path.startswith("$HOME/the skill/"), path)
+            self.assertTrue(os.path.isfile(path.replace("$HOME", self.tmp.name)), path)
+        self.assertIn('git --git-dir "$HOME/git dirs/wiki.git"', readme)
+        for name in ("AGENTS.md", "log.md", "tools/README.md"):  # the notes do not name the user's home folder
+            self.assertNotIn(self.skill.parent.name, (self.wiki / name).read_text(encoding="utf-8"))
 
     def test_upgrade_with_a_changed_readme_row(self):
         readme = self.wiki / "tools" / "README.md"
@@ -55,6 +64,35 @@ class InitWiki(unittest.TestCase):
         log = (self.wiki / "log.md").read_text(encoding="utf-8")
         self.assertIn("Checks after the upgrade: 1 passed, 0 failed;", log)
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+
+class Portable(unittest.TestCase):
+    def test_only_paths_in_the_home_folder_use_home(self):
+        home = os.path.abspath(os.path.expanduser("~"))
+        self.assertEqual(init_wiki.portable(os.path.join(home, "a b", "c")), "$HOME/a b/c")
+        self.assertEqual(init_wiki.portable(home + "2"), (home + "2").replace(os.sep, "/"))
+        if os.name == "nt":  # paths ignore case
+            self.assertEqual(init_wiki.portable(os.path.join(home.swapcase(), "Wiki.git")), "$HOME/Wiki.git")
+
+
+class GitDirectory(unittest.TestCase):
+    def test_the_wiki_or_a_folder_in_it_is_refused(self):
+        dest = os.path.join(tempfile.gettempdir(), "no-such-wiki")
+        inside = [dest, dest + os.sep, os.path.join(dest, "x.git")]
+        if os.name == "nt":  # paths ignore case
+            inside += [os.path.join(tempfile.gettempdir(), "NO-such-wiki"), os.path.join(tempfile.gettempdir(), "NO-such-wiki", "x.git")]
+        for path in inside:
+            with self.subTest(path), self.assertRaises(SystemExit):
+                init_wiki.plan_git(dest, "separate:" + path)
+        self.assertEqual(init_wiki.plan_git(dest, f"separate:{dest}.git"), ("separate", dest + ".git"))  # beside it
+
+    @unittest.skipUnless(os.name == "nt", "drive letters are a Windows feature")
+    def test_on_another_drive(self):
+        self.assertEqual(init_wiki.plan_git(r"Y:\no wiki", r"separate:Z:\no-such.git"), ("separate", r"Z:\no-such.git"))
+
+    @unittest.skipUnless(os.name == "nt", "drive letters are a Windows feature")
+    def test_git_bash_path(self):
+        self.assertEqual(init_wiki.plan_git(r"Y:\no wiki", "separate:/z/a b/no-such.git"), ("separate", r"z:\a b\no-such.git"))
 
 
 if __name__ == "__main__":

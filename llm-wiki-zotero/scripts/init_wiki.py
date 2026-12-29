@@ -58,6 +58,15 @@ ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
 DEFAULT_INSTALL = os.path.join("~", ".claude", "skills", "llm-wiki-zotero")
 
 
+def portable(path):
+    """`path` for the generated notes: $HOME for the home folder, and forward slashes. In double quotes it works in sh,
+    Git Bash and PowerShell (~ does not expand in quotes), and the notes do not name the user."""
+    path, home = os.path.abspath(path), os.path.join(os.path.abspath(os.path.expanduser("~")), "")
+    if os.path.normcase(path).startswith(os.path.normcase(home)):
+        path = os.path.join("$HOME", path[len(home):])
+    return path.replace(os.sep, "/")
+
+
 def installed_skill():
     """The installed skill folder, or exit with install advice if this script is not running from it."""
     here = os.path.dirname(HERE)
@@ -67,8 +76,7 @@ def installed_skill():
                  f"maintained in the installed skill. Expected it at {want}, but this script runs from {here}.\n"
                  f"Install it there (e.g. ln -s \"{here}\" {DEFAULT_INSTALL}, or copy the folder), or set\n"
                  f"ZOTERO_LLM_WIKI_SKILL to the folder where it is installed, then run the installed copy.")
-    home = os.path.expanduser("~")
-    return "~" + want[len(home):] if want.startswith(home + os.sep) else want
+    return portable(want)
 
 
 def zotero_library():
@@ -113,11 +121,13 @@ def plan_git(dest, mode):
             sys.exit("git is not installed; install it or pass --git none.")
         path = mode.split(":", 1)[1] if ":" in mode else os.path.join(
             "~", ".local", "share", "llm-wiki-zotero", os.path.basename(dest.rstrip(os.sep)) + ".git")
+        if os.name == "nt":  # Git Bash turns /c/x into C:/x, but not after "separate:"
+            path = re.sub(r"^/([A-Za-z])(?=/)", r"\1:", path)
         gitdir = os.path.abspath(os.path.expanduser(path))
         if os.path.exists(gitdir) and os.listdir(gitdir):
             sys.exit(f"{gitdir} exists and is not empty; choose a new path for the git directory.")
-        if os.path.commonpath([gitdir, dest]) == dest:
-            sys.exit(f"The git directory {gitdir} would be inside the wiki; choose a path outside it.")
+        if os.path.normcase(os.path.join(gitdir, "")).startswith(os.path.normcase(os.path.join(dest, ""))):
+            sys.exit(f"The git directory {gitdir} would be the wiki or inside it; choose a path outside it.")
         return "separate", gitdir
     sys.exit("--git must be inside, separate, separate:PATH or none")
 
@@ -138,11 +148,12 @@ def git_setup(dest, kind, gitdir):
     if code:
         raise RuntimeError(f"git init failed: {text}")
     run(["git", "config", "core.worktree", dest], dest)
+    gitdir = portable(gitdir)
     return (f"git directory `{gitdir}`, outside this folder, which is its work tree",
             f"- The git directory is `{gitdir}` (`git init --separate-git-dir`); this folder's `.git` is a one-line\n"
             f"  pointer file to it, so cloud sync copies only the pointer, never the object store. `core.worktree`\n"
-            f"  points back here, so `git --git-dir {gitdir} …` works from anywhere. If this folder moves, run\n"
-            f"  `git --git-dir {gitdir} config core.worktree <new path>`.\n"
+            f"  points back here, so `git --git-dir \"{gitdir}\" …` works from anywhere. If this folder moves, run\n"
+            f"  `git --git-dir \"{gitdir}\" config core.worktree <new path>`.\n"
             f"- On another machine the synced pointer leads nowhere, so git fails in this folder there. Do not replace the\n"
             f"  pointer on that machine: the sync service would copy the replacement back and break this machine's link.\n"
             f"  Edit there without git and commit from this machine (the edits then show up as pre-existing changes,\n"

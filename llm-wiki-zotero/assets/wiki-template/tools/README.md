@@ -40,9 +40,9 @@ without changing the policy. Set up {{DATE}} ({{ENVIRONMENT}}).
 ## Changing a tool (AGENTS.md §12)
 
 1. Edit the tool in `{{SKILL_DIR}}/assets/wiki-template/tools/`, add a test to `test_tools.py` there, and run
-   `python3 -I {{SKILL_DIR}}/assets/wiki-template/tools/test_tools.py`.
+   `python3 -I "{{SKILL_DIR}}/assets/wiki-template/tools/test_tools.py"`.
 2. If the skill folder is a git clone (or a link to one), commit the change there.
-3. From the wiki root, `python3 {{SKILL_DIR}}/scripts/init_wiki.py --upgrade-tools . [--trailer "LINE"]`: it replaces the
+3. From the wiki root, `python3 "{{SKILL_DIR}}/scripts/init_wiki.py" --upgrade-tools . [--trailer "LINE"]`: it replaces the
    changed tools, runs the tests and the linter (errors only), appends a `fix` entry to `log.md` and commits the tools and
    the log. It prints the template's rows of this README that differ from yours; update the rows that apply.
 
@@ -469,6 +469,6 @@ edit index lines by hand: change the page's `summary:` or heading. Agents read t
 
 - **Tools are maintained in the installed skill** (`{{SKILL_DIR}}`), so one copy stays the source and fixes reach every
   wiki made from it. To change a tool: edit it in `{{SKILL_DIR}}/assets/wiki-template/tools/`, run
-  `python3 -I {{SKILL_DIR}}/assets/wiki-template/tools/test_tools.py`, commit there if the skill is a git clone, then run
-  `python3 {{SKILL_DIR}}/scripts/init_wiki.py --upgrade-tools .` here (it tests, logs and commits). `wikilint.py` warns
+  `python3 -I "{{SKILL_DIR}}/assets/wiki-template/tools/test_tools.py"`, commit there if the skill is a git clone, then run
+  `python3 "{{SKILL_DIR}}/scripts/init_wiki.py" --upgrade-tools .` here (it tests, logs and commits). `wikilint.py` warns
   (`tools`) while `tools/` differs from the skill or the skill is missing.
