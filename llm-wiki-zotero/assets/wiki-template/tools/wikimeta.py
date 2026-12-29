@@ -255,7 +255,7 @@ def load_pages():
         for f in sorted(os.listdir(p)) if os.path.isdir(p) else []:
             if f.endswith(".md"):
                 path = os.path.join(p, f)
-                text = open(path, encoding="utf-8").read()
+                text = read_text(path)
                 fields, body, errors = parse_frontmatter(text)
                 pages.setdefault(f[:-3], []).append(dict(dir=d, path=path, fields=fields, body=body, errors=errors))
     return pages
@@ -415,16 +415,38 @@ def parse_fingerprint(s):
 
 # ---------------------------------------------------------------- safe file writes
 
+RETRIES = 39 if os.name == "nt" else 0   # on macOS and Linux a PermissionError lasts, and fails at once as it did
+
+
+def retry_locked(fn, *args):
+    """fn(*args), retried for about 4 s on Windows: there replacing or deleting a file raises PermissionError while
+    another process (a cloud-sync client, a virus scanner) briefly has it open, and so does opening one that is
+    being replaced."""
+    for _ in range(RETRIES):
+        try:
+            return fn(*args)
+        except PermissionError:
+            time.sleep(0.1)
+    return fn(*args)
+
+
+def read_text(path):
+    def read():
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    return retry_locked(read)
+
+
 def atomic_write(path, text):
     """Write via a temp file in the same directory and os.replace, so readers never see a partial file."""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix="." + os.path.basename(path) + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
-        os.replace(tmp, path)
+        retry_locked(os.replace, tmp, path)
     except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
+        with contextlib.suppress(OSError):  # never hide the first error
+            retry_locked(os.unlink, tmp)
         raise
 
 
@@ -488,7 +510,7 @@ def pending_parse():
     if not os.path.exists(PENDING):
         return [], []
     items, problems = [], []
-    for n, line in enumerate(open(PENDING, encoding="utf-8").read().splitlines(), 1):
+    for n, line in enumerate(read_text(PENDING).splitlines(), 1):
         box = CHECKBOX.match(line)
         if not box:
             continue
@@ -531,7 +553,7 @@ def queue_reviews(entries, header, stats=None):
             stats["resolved"] = skipped
         if not lines:
             return 0
-        text = open(PENDING, encoding="utf-8").read() if os.path.exists(PENDING) else header
+        text = read_text(PENDING) if os.path.exists(PENDING) else header
         text = text.replace("*(no open items)*\n", "")
         if not text.endswith("\n"):
             text += "\n"
@@ -555,12 +577,15 @@ A (page, cause) recorded here is never queued again. A new revision of the cause
 LEDGER_LINE = re.compile(r"^- (\d{4}-\d{2}-\d{2}) (\S+) \(cause: ([^\s()]+)\) ((?:\[\[[^\]|#\\]+\]\](?:, )?)+) — (.+)$")
 
 
-def ledger_parse():
-    """(records, problems) from reviewed.md. records: (date, outcome, cause or None, [pages], basis)."""
-    if not os.path.exists(REVIEWED):
-        return [], []
+def ledger_parse(text=None):
+    """(records, problems) from reviewed.md, or from `text` in its form. records: (date, outcome, cause or None,
+    [pages], basis)."""
+    if text is None:
+        if not os.path.exists(REVIEWED):
+            return [], []
+        text = read_text(REVIEWED)
     records, problems = [], []
-    for n, line in enumerate(open(REVIEWED, encoding="utf-8").read().splitlines(), 1):
+    for n, line in enumerate(text.splitlines(), 1):
         if not line.startswith("- "):
             continue
         m = LEDGER_LINE.match(line)
@@ -584,7 +609,8 @@ def resolved_keys():
 def resolve_reviews(pages, cause=None, outcome=None, basis=None, date=None):
     """Resolve the open items of `pages` (all causes, or only `cause`): record them in reviewed.md with the
     outcome and its basis, one line per cause, then delete them from pending.md. Returns the count resolved.
-    The ledger is written first, so an interruption can leave an item open but never lose a resolution."""
+    The ledger is written first, so an interruption can leave an item open but never lose a resolution. Resolving
+    it again with the same outcome and basis then only closes it: the ledger does not get a second record."""
     import datetime
     if isinstance(pages, str):
         pages = [pages]
@@ -597,7 +623,7 @@ def resolve_reviews(pages, cause=None, outcome=None, basis=None, date=None):
         if not os.path.exists(PENDING):
             return 0
         by_cause, kept = {}, []
-        for line in open(PENDING, encoding="utf-8").read().splitlines(keepends=True):
+        for line in read_text(PENDING).splitlines(keepends=True):
             m = PENDING_ITEM.match(line.rstrip("\n"))
             if m and m.group(1).strip() in pages:
                 c = CAUSE.search(m.group(2))
@@ -609,13 +635,26 @@ def resolve_reviews(pages, cause=None, outcome=None, basis=None, date=None):
         n = sum(len(v) for v in by_cause.values())
         if not n:
             return 0
-        ledger = open(REVIEWED, encoding="utf-8").read() if os.path.exists(REVIEWED) else LEDGER_HEADER
-        if not ledger.endswith("\n"):
-            ledger += "\n"
+        ledger = read_text(REVIEWED) if os.path.exists(REVIEWED) else LEDGER_HEADER
+        # Only lines with this basis can hold the same record. Parsing just those keeps `review.py resolve`, which
+        # calls this once per line of its file, fast on a ledger of many thousand records.
+        basis = basis.strip()
+        same, i = [], ledger.find(basis)
+        while i >= 0:
+            start, end = ledger.rfind("\n", 0, i) + 1, ledger.find("\n", i)
+            end = len(ledger) if end < 0 else end
+            same.append(ledger[start:end])
+            i = ledger.find(basis, end)
+        # a causeless item may recur, so its record counts as the same one only on the same date
+        recorded = {(p, c or d, o, b) for d, o, c, ps, b in ledger_parse("\n".join(same))[0] for p in ps}
+        lines = ""
         for c in sorted(by_cause, key=lambda x: x or ""):
-            plist = ", ".join(f"[[{p}]]" for p in dict.fromkeys(by_cause[c]))
-            ledger += f"- {date} {outcome} (cause: {c or 'none'}) {plist} — {basis.strip()}\n"
-        atomic_write(REVIEWED, ledger)
+            new = [p for p in dict.fromkeys(by_cause[c]) if (p, c or date, outcome, basis) not in recorded]
+            if new:
+                plist = ", ".join(f"[[{p}]]" for p in new)
+                lines += f"- {date} {outcome} (cause: {c or 'none'}) {plist} — {basis}\n"
+        if lines:
+            atomic_write(REVIEWED, ledger + ("" if ledger.endswith("\n") else "\n") + lines)
         text = "".join(kept)
         if not any(PENDING_ITEM.match(l) for l in text.splitlines()) and "*(no open items)*" not in text:
             text = text.rstrip("\n") + "\n\n*(no open items)*\n"

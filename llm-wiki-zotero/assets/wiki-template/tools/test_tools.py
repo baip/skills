@@ -641,6 +641,126 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             os.path.realpath = real_realpath
 
+        # ---- a file briefly held by another process (Windows raises PermissionError on replace) ----
+        import time
+        real_replace, real_sleep, naps = os.replace, time.sleep, []
+
+        def held(target, times):  # os.replace onto `target` fails `times` times, then works
+            left = [times]
+
+            def replace(src, dst):
+                if dst == target and left[0]:
+                    left[0] -= 1
+                    raise PermissionError(13, "Access is denied", dst)
+                real_replace(src, dst)
+            return replace
+
+        def temp_files():
+            return [f for f in os.listdir(tmp) if f.endswith(".tmp")]
+        time.sleep = naps.append
+        retries = wikimeta.RETRIES
+        try:
+            wikimeta.RETRIES = 0                    # macOS and Linux: a PermissionError is no passing lock there
+            clear_queue()
+            before = open(wikimeta.PENDING, encoding="utf-8").read()
+            os.replace = held(wikimeta.PENDING, 1)
+            try:
+                wikimeta.atomic_write(wikimeta.PENDING, before + "x\n")
+                failed = False
+            except PermissionError:
+                failed = True
+            check("held file: outside Windows a PermissionError fails at once and leaves no temp file",
+                  failed and naps == [] and open(wikimeta.PENDING, encoding="utf-8").read() == before and temp_files() == [])
+            os.replace = real_replace
+            check("held file: retries on Windows only", retries == (39 if os.name == "nt" else 0))
+            wikimeta.RETRIES = 39                   # Windows
+
+            wikimeta.queue_reviews([("c3", "wiki:c1@11111111", "re-check"), ("t1", "wiki:c1@11111111", "re-check")], "")
+            before = open(wikimeta.PENDING, encoding="utf-8").read()
+            os.replace = held(wikimeta.PENDING, 3)
+            wikimeta.atomic_write(wikimeta.PENDING, before + "x\n")
+            check("held file: the write waits and succeeds", open(wikimeta.PENDING, encoding="utf-8").read() == before + "x\n" and len(naps) == 3)
+            wikimeta.atomic_write(wikimeta.PENDING, before)
+            open(rf, "w", encoding="utf-8", newline="\n").write("".join(
+                f"{p}\twiki:c1@11111111\tunchanged\tre-read against the revised c1\n" for p in ("c3", "t1")))
+            os.replace = held(wikimeta.PENDING, 10 ** 6)
+            try:
+                run(review.cmd_resolve, file=rf)
+                raised = False
+            except SystemExit as ex:
+                raised = "0 item(s) resolved" in str(ex) and "again" in str(ex)
+            check("held file: a lasting lock is an error that keeps the old file and leaves no temp file",
+                  raised and open(wikimeta.PENDING, encoding="utf-8").read() == before and temp_files() == [])
+            check("resolve: an interruption after the ledger write leaves the item open",
+                  queued() == ["c3", "t1"] and [r[3] for r in wikimeta.ledger_parse()[0]] == [["c3"]])
+            os.replace = held(wikimeta.REVIEWED, 10 ** 6)
+            wikimeta.resolve_reviews("c3", "wiki:c1@11111111", "unchanged", "re-read against the revised c1")
+            check("resolve: a rerun does not rewrite a ledger it adds nothing to", queued() == ["t1"])
+            os.replace, naps[:] = real_replace, []
+            wikimeta.atomic_write(wikimeta.PENDING, before)
+            left = [2]
+
+            def busy_open(*a, **k):  # another process is replacing the file
+                if left[0]:
+                    left[0] -= 1
+                    raise PermissionError(13, "Permission denied")
+                return open(*a, **k)
+            wikimeta.open = busy_open
+            check("held file: a read waits too", queued() == ["c3", "t1"] and len(naps) == 2)
+        finally:
+            os.replace, time.sleep, wikimeta.RETRIES = real_replace, real_sleep, retries
+            wikimeta.__dict__.pop("open", None)
+        with open(rf, encoding="utf-8") as f:
+            decisions = f.read()
+        open(rf, "w", encoding="utf-8", newline="\n").write(decisions.replace("t1\twiki:c1@11111111\tunchanged\tre-read against the revised c1", "t1\twiki:c1@11111111\tunchanged\tshort"))
+        try:
+            run(review.cmd_resolve, file=rf); refused = False
+        except SystemExit:
+            refused = True
+        check("resolve: a basis that is too short is refused before anything is resolved", refused and queued() == ["c3", "t1"])
+        ledger = open(wikimeta.REVIEWED, "rb").read()
+        open(wikimeta.REVIEWED, "wb").write(ledger + b"- caf\xe9\n")       # not UTF-8
+        open(rf, "w", encoding="utf-8", newline="\n").write(decisions)
+        try:
+            run(review.cmd_resolve, file=rf); msg = ""
+        except SystemExit as ex:
+            msg = str(ex)
+        check("resolve: a ledger that is not UTF-8 is a one-line error, not a traceback", "codec can't decode" in msg
+              and queued() == ["c3", "t1"])
+        open(wikimeta.REVIEWED, "wb").write(ledger)
+        open(rf, "w", encoding="utf-8-sig", newline="\n").write(decisions)  # with a BOM, as PowerShell 5.1 writes it
+        out = run(review.cmd_resolve, file=rf)
+        check("resolve: a rerun closes every item and records none twice", "resolved 2 item(s) from 2 line(s)" in out
+              and queued() == [] and [r[3] for r in wikimeta.ledger_parse()[0]] == [["c3"], ["t1"]])
+        wikimeta.queue_reviews([("c3", None, "by hand")], "")
+        before = open(wikimeta.PENDING, encoding="utf-8").read()
+        for day in ("2026-10-18", "2026-10-18", "2026-10-19"):  # the second is a rerun, the third a later review
+            open(wikimeta.PENDING, "w", encoding="utf-8", newline="\n").write(before)
+            wikimeta.resolve_reviews("c3", None, "unchanged", "checked by hand again", day)
+        check("resolve: a causeless item that recurs on a later day is recorded again",
+              [r[0] for r in wikimeta.ledger_parse()[0] if r[2] is None] == ["2026-10-18", "2026-10-19"])
+        open(wikimeta.PENDING, "w", encoding="utf-8", newline="\n").write("- [ ] [[c3]] re-check (cause: wiki:c1@11111111)\n")
+        wikimeta.resolve_reviews("c3", None, "corrected", "the rerun decided otherwise")
+        check("resolve: a different decision for the same cause is still recorded",
+              [r[1] for r in wikimeta.ledger_parse()[0] if r[3] == ["c3"] and r[2]] == ["unchanged", "corrected"])
+        many = "".join(f"- 2026-10-01 unchanged (cause: wiki:x{i}@11111111) [[p{i}]] — screened in pass {i}\n" for i in range(2000))
+        open(wikimeta.REVIEWED, "w", encoding="utf-8", newline="\n").write(
+            wikimeta.LEDGER_HEADER + many + "- 2026-10-02 unchanged (cause: wiki:c1@11111111) [[c3]] — re-read against c1, last")
+        parsed, real_parse = [], wikimeta.ledger_parse
+        wikimeta.ledger_parse = lambda text=None: parsed.append(text) or real_parse(text)
+        try:
+            for basis in ("re-read against c1, last", "re-read against c1"):   # the first is recorded, on the last line
+                open(wikimeta.PENDING, "w", encoding="utf-8", newline="\n").write("- [ ] [[c3]] re-check (cause: wiki:c1@11111111)\n")
+                wikimeta.resolve_reviews("c3", None, "unchanged", basis)
+        finally:
+            wikimeta.ledger_parse = real_parse
+        check("resolve: a long ledger is searched for the record by its basis, not parsed whole",
+              [t.count("\n") + 1 for t in parsed] == [1, 1] and parsed[0] == parsed[1])
+        check("resolve: a record on the ledger's last line counts, and a basis that is only part of another does not",
+              [r[4] for r in wikimeta.ledger_parse()[0] if r[3] == ["c3"]] == ["re-read against c1, last", "re-read against c1"])
+        open(wikimeta.REVIEWED, "w", encoding="utf-8", newline="\n").write(wikimeta.LEDGER_HEADER)
+        clear_queue()
+
         # ---- sixth review: a missing Last-Modified-Version must not pass as a consistent snapshot ----
         import urllib.request as _ur
 

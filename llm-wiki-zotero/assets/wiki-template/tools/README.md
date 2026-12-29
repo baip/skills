@@ -83,6 +83,10 @@ Lint checks the line format, outcome, basis length and links.
 
 - `pending.md` and `reviewed.md` updates take exclusive locks (the ledger is written first). The lock file is in the system temp directory, keyed by path, not in
   the (possibly cloud-synced) wiki. Locking uses `fcntl` on macOS and Linux and `msvcrt` on Windows. They then replace the file atomically (temp file plus `os.replace`). `stamp` and `relink.py` also write atomically.
+- On Windows a cloud-sync client can hold a file for a moment; the tools then retry the replacement for about 4 s. If a
+  `review.py done` or `resolve` still stops partway, run the same command again: it closes what is still open, and
+  `resolve` lists the lines already done as matching no open item. An item with a cause gets no second ledger record,
+  unless the outcome or basis differs; one without a cause gets a second one if the rerun falls on a later date.
 - Locks only coordinate processes on **one machine**. Do not run tools against the same wiki from two computers at once.
 
 ## Reading PDFs (AGENTS.md §7)

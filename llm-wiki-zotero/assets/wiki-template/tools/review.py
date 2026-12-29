@@ -277,13 +277,15 @@ def cmd_screen(a):
 def cmd_resolve(a):
     """Resolve many items from a file, one per line: PAGE<TAB>CAUSE<TAB>OUTCOME<TAB>BASIS (a screening pass's output)."""
     rows, bad = [], []
-    for i, line in enumerate(open(a.file, encoding="utf-8").read().splitlines(), 1):
+    for i, line in enumerate(open(a.file, encoding="utf-8-sig").read().splitlines(), 1):  # PowerShell may write a BOM
         if not line.strip() or line.startswith("#"):
             continue
         parts = line.split("\t")
         if len(parts) != 4 or parts[2] not in wikimeta.OUTCOMES:
             bad.append(f"line {i}: want PAGE<TAB>CAUSE<TAB>OUTCOME<TAB>BASIS with OUTCOME one of {', '.join(wikimeta.OUTCOMES)}")
             continue
+        if len(parts[3].strip()) < 10:
+            bad.append(f"line {i}: the basis is missing or too short (at least 10 characters)")
         rows.append([p.strip() for p in parts])
     if bad:
         sys.exit("\n".join(bad[:20]))
@@ -291,8 +293,11 @@ def cmd_resolve(a):
     for page, cause, outcome, basis in rows:
         try:
             k = wikimeta.resolve_reviews([page], cause, outcome, basis)
-        except ValueError as e:
+        except ValueError as e:     # pending.md or reviewed.md is not UTF-8
             sys.exit(f"{page} ({cause}): {e}")
+        except OSError as e:
+            sys.exit(f"stopped at {page} ({cause}) with {n} item(s) resolved: {e}\n"
+                     "Run the same command again: it closes what is still open and records nothing twice.")
         n += k
         if not k:
             missing.append(f"{page} ({cause})")
