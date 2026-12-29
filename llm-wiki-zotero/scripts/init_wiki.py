@@ -95,8 +95,9 @@ def zotero_library():
 
 
 def run(cmd, cwd):
+    """(exit code, output). Standard error is included only when the command fails: git warns there on success."""
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV)
-    return p.returncode, (p.stdout + p.stderr).strip()
+    return p.returncode, (p.stdout + (p.stderr if p.returncode else "")).strip()
 
 
 def check(dest, strict=True):
@@ -242,6 +243,10 @@ def upgrade(a):
     in_git = run(["git", "rev-parse", "--is-inside-work-tree"], dest)[0] == 0 if shutil.which("git") else False
     changed = [n for n in TOOLS if not os.path.exists(os.path.join(tdir, n)) or
                open(os.path.join(TEMPLATE, "tools", n), "rb").read() != open(os.path.join(tdir, n), "rb").read()]
+    log_dirty = in_git and bool(run(["git", "status", "--porcelain", "--", "log.md"], dest)[1])
+    if in_git and not log_dirty:  # and those an earlier upgrade replaced but never logged, because its checks failed
+        changed += [n for n in TOOLS if n not in changed and
+                    run(["git", "status", "--porcelain", "--", os.path.join("tools", n)], dest)[1]]
     if not changed:
         print(f"Tools in {tdir} are already current.")
         for label, ok, line in check(dest, strict=False):
@@ -276,7 +281,6 @@ def upgrade(a):
         print("  Checks failed: no log entry or commit was made. Fix the failure, or restore the previous tools.")
         sys.exit(1)
     log = os.path.join(dest, "log.md")
-    log_dirty = in_git and bool(run(["git", "status", "--porcelain", "--", "log.md"], dest)[1])
     date = datetime.date.today().isoformat()
     entry = (f"\n## [{date}] fix | Tool upgrade from the llm-wiki-zotero skill\n"
              f"- ~ tools/{', tools/'.join(changed)} replaced with the skill's current versions; pages and AGENTS.md untouched.\n"

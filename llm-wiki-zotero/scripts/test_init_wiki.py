@@ -6,7 +6,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import init_wiki
 
-TOOL_TESTS = "print('ok   one')\nprint('0 failed')\n"  # fast stand-in
+TOOL_TESTS = "import sys\nprint('ok   one')\nprint('0 failed')\nprint('warning: noise', file=sys.stderr)\n"  # fast stand-in
 
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
@@ -64,6 +64,15 @@ class InitWiki(unittest.TestCase):
         log = (self.wiki / "log.md").read_text(encoding="utf-8")
         self.assertIn("Checks after the upgrade: 1 passed, 0 failed;", log)
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_upgrade_finishes_one_that_stopped_before_its_commit(self):
+        zot = self.template / "tools" / "zot.py"
+        zot.write_text(zot.read_text(encoding="utf-8") + "# newer\n", encoding="utf-8")
+        shutil.copyfile(zot, self.wiki / "tools" / "zot.py")
+        self.init(str(self.wiki), "--upgrade-tools")
+        self.assertIn("tools/zot.py replaced", (self.wiki / "log.md").read_text(encoding="utf-8"))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertIn("already current", self.init(str(self.wiki), "--upgrade-tools"))
 
 
 class Portable(unittest.TestCase):

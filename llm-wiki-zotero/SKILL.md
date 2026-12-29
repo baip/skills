@@ -121,7 +121,8 @@ are copied to a temp folder, never into the wiki. It never touches pages, `AGENT
 the template's README rows for the tools that changed: show those to the user and update their README if they agree.
 If the user's schema has diverged from the template, compare the two and propose changes; the schema is theirs
 (AGENTS.md §1, §8.6). Before upgrading, run `git status`: uncommitted changes of unknown authorship are the user's to
-resolve first (AGENTS.md §2.10).
+resolve first (AGENTS.md §2.10). An upgrade overwrites uncommitted hand edits to the tools, and in a git repository it makes no
+backup of them.
 
 ## What not to do
 
