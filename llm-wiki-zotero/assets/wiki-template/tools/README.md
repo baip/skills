@@ -51,6 +51,8 @@ without changing the policy. Set up {{DATE}} ({{ENVIRONMENT}}).
 **Fingerprints.**
 - Format `v3`: five parts, `biblio` (bibliographic and venue fields), `abstract`, `pdf` (each PDF bound to its
   attachment key: MD5, or link mode, path and mtime when Zotero has none), `notes`, `ann` (with page label and position).
+  For a standalone PDF (no parent item), `pdf` and `ann` cover the PDF itself. A baseline stamped before the tools did
+  this has `pdf:none` and counts as INCOMPLETE: check the page against the PDF, then stamp it again.
 - **Complete or nothing**: all five parts, each a valid hash or `none`. A missing, malformed or partial fingerprint
   certifies nothing: lint rejects it, `changed` reports it as INCOMPLETE, and stamping over it queues the dependents.
 - A stored fingerprint is compared **with the algorithm that produced it**: a v2 baseline is checked with v2 before it

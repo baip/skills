@@ -247,6 +247,32 @@ fake(ITEM, CHILDREN, ANNS)
 check("incomplete baseline -> 'incomplete', treated as a scientific change",
       zot.compare("v3", "RKJEQMJ4") == ("incomplete", [], "scientific re-read"))
 
+# ---- a standalone PDF attachment (no parent item): the item is the PDF, its children are annotations ----
+PDF_ITEM = {"key": "RKJEQMJ4", "data": {"title": "scan", "itemType": "attachment", "contentType": "application/pdf",
+                                         "linkMode": "linked_file", "path": "/x/scan.pdf", "md5": "m1"}}
+fake(PDF_ITEM, ANNS, [])
+alone = zot.fingerprint("RKJEQMJ4")
+check("standalone PDF: the file and its annotations are fingerprinted", alone["pdf"] != "none" and alone["ann"] != "none")
+check("standalone PDF: a fresh baseline is ok", zot.compare(zot.fp_string(alone), "RKJEQMJ4") == ("ok", [], None))
+i, a = copy.deepcopy(PDF_ITEM), copy.deepcopy(ANNS)
+i["data"]["md5"] = "m2"
+fake(i, a, [])
+check("standalone PDF: a replaced file is a scientific change",
+      zot.compare(zot.fp_string(alone), "RKJEQMJ4") == ("changed", ["pdf"], "scientific re-read"))
+a[0]["data"]["annotationComment"] = "new comment"
+fake(PDF_ITEM, a, [])
+check("standalone PDF: an edited annotation is a scientific change",
+      zot.compare(zot.fp_string(alone), "RKJEQMJ4") == ("changed", ["ann"], "scientific re-read"))
+check("standalone PDF: an old baseline without the PDF is incomplete, not a change in Zotero",
+      zot.compare(zot.fp_string(dict(alone, pdf="none", ann="none")), "RKJEQMJ4") == ("incomplete", [], "scientific re-read"))
+check("standalone PDF: pdf_attachments lists the attachment itself", [p[:2] for p in zot.pdf_attachments("RKJEQMJ4")] == [("RKJEQMJ4", "/x/scan.pdf")])
+fake(ITEM, [], [])
+check("an ordinary item without a PDF keeps pdf:none and stays ok",
+      zot.fingerprint("RKJEQMJ4")["pdf"] == "none" and zot.compare(zot.fp_string(zot.fingerprint("RKJEQMJ4")), "RKJEQMJ4")[0] == "ok")
+fake(ITEM, CHILDREN, ANNS)
+check("an ordinary item that gains its first PDF is a change, not an incomplete baseline",
+      zot.compare(zot.fp_string(dict(base, pdf="none", ann="none")), "RKJEQMJ4")[:2] == ("changed", ["pdf", "ann"]))
+
 # ---- third review: quoting, invalid input, fences ------------------------------------------
 check("'' decodes to one apostrophe", fm("title: 'O''Brien'")[0].get("title") == "O'Brien")
 check("escaped quote + comma stays one list element", fm('tags: ["a \\" , b", c]')[0].get("tags") == ['a " , b', "c"])

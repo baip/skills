@@ -253,6 +253,11 @@ def cmd_search(a):
         print(row(it))
 
 
+def content_records(key, it):
+    """The attachments and notes of an item. A standalone attachment (a PDF with no parent item) is its own."""
+    return [it] if it["data"]["itemType"] == "attachment" else get_all(f"/items/{key}/children")
+
+
 def cmd_item(a):
     it = get(f"/items/{a.key}")
     d = it["data"]
@@ -274,7 +279,7 @@ def cmd_item(a):
     print("zotero_tags: " + ", ".join(t["tag"] for t in d.get("tags", [])))
     print(f"abstract: {d.get('abstractNote', '')}")
     print("children:")
-    for c in get(f"/items/{a.key}/children"):
+    for c in content_records(a.key, it):
         cd = c["data"]
         if cd["itemType"] == "attachment":
             n_ann = len(get(f"/items/{c['key']}/children")) if cd.get("contentType") == "application/pdf" else 0
@@ -315,11 +320,8 @@ def base_attachment_path():
 
 def pdf_attachments(key):
     """(attachment key, absolute path, exists) for each PDF of an item, or for a PDF attachment key itself."""
-    it = get(f"/items/{key}")
-    atts = [it] if it["data"]["itemType"] == "attachment" else \
-        [c for c in get(f"/items/{key}/children") if c["data"]["itemType"] == "attachment"]
     out = []
-    for c in atts:
+    for c in content_records(key, get(f"/items/{key}")):
         d = c["data"]
         if d.get("contentType") != "application/pdf":
             continue
@@ -453,9 +455,9 @@ def library_version():
 
 def _collect(key):
     """Raw Zotero content an ingest depends on: item data, PDF attachments, notes, annotations."""
-    d = get(f"/items/{key}")["data"]
+    it = get(f"/items/{key}")
     pdfs, notes, ann = [], [], []
-    for c in get_all(f"/items/{key}/children"):
+    for c in content_records(key, it):
         cd = c["data"]
         if cd["itemType"] == "note":
             notes.append((c["key"], cd.get("note", "")))
@@ -469,7 +471,7 @@ def _collect(key):
                                 xd.get("annotationComment", ""), xd.get("annotationColor", ""),
                                 xd.get("annotationPageLabel", ""), xd.get("annotationPosition", ""),
                                 xd.get("annotationSortIndex", "")))
-    return d, pdfs, notes, ann
+    return it["data"], pdfs, notes, ann
 
 
 def snapshot(key, retries=3):
@@ -528,6 +530,8 @@ def compare(stored, raw):
         return "incomplete", [], "scientific re-read"
     version, old = r
     new = fingerprint_from(raw, version)
+    if raw[0].get("itemType") == "attachment" and old["pdf"] == "none" != new["pdf"]:
+        return "incomplete", [], "scientific re-read"  # stamped before a standalone PDF was hashed
     diff = [k for k in FP_PARTS[version] if old[k] != new[k]]
     if not diff:
         return "ok", [], None
@@ -620,7 +624,7 @@ def cmd_changed(a):
         n += 1
         entries = review_entries(pages, name, diff, kind, today, fp_string(fingerprint_from(raw)))
         label = "INCOMPLETE" if status == "incomplete" else "CHANGED   "
-        print(f"{label} {name} ({pg['fields']['zotero_key']}): {', '.join(diff) or 'baseline unreadable'} -> {kind}; "
+        print(f"{label} {name} ({pg['fields']['zotero_key']}): {', '.join(diff) or 'baseline incomplete or unreadable'} -> {kind}; "
               f"to review: {', '.join(p for p, _, _ in entries if p != name) or 'none'}")
         queue += entries
     print(f"{n} need attention")
