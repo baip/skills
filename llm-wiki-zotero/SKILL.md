@@ -22,7 +22,7 @@ This skill does two things:
 
 Check, and fix with the user, the things setup depends on:
 
-- **Zotero is running** and its local API answers: `curl -s http://localhost:23119/api/users/0/items/top?limit=1`. If
+- **Zotero is running** and its local API answers: `curl -s http://127.0.0.1:23119/api/users/0/items/top?limit=1`. If
   not, ask the user to start Zotero 7+ and tick Settings → Advanced → "Allow other applications on this computer to
   communicate with Zotero". Do not work around a closed Zotero by reading its database: the wiki's policy is to read
   Zotero only through its API, never `zotero.sqlite`.
@@ -42,7 +42,7 @@ Check, and fix with the user, the things setup depends on:
   `init_wiki.py` refuses to run from anywhere else and prints the install command; install it with the user's
   agreement, then run the installed copy.
 
-- **The agent may do what the wiki needs**: reach `localhost:23119` (Zotero), write in the wiki folder, the temp
+- **The agent may do what the wiki needs**: reach `127.0.0.1:23119` (Zotero), write in the wiki folder, the temp
   directory, a separate git directory and this skill's folder, and run `python3`, `git` and poppler. Claude Code asks
   for permission as it goes. Codex's default sandbox blocks the network and writes outside the folder it was started
   in, and OpenCode may ask before shell commands: the new wiki's `tools/README.md` ("Running under other coding

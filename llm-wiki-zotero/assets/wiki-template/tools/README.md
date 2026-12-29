@@ -278,7 +278,7 @@ Every rule is in `AGENTS.md`, which Codex and OpenCode load by themselves and Cl
 tools are plain `python3 -I tools/…` commands (on Windows, `python` or `py -3` if there is no `python3`), so what differs between agents is only what they are allowed to do. The
 wiki needs:
 
-1. network access to `localhost:23119` (Zotero's local API, and Better BibTeX on the same port);
+1. network access to `127.0.0.1:23119` (Zotero's local API, and Better BibTeX on the same port);
 2. writes to this folder, the system temp directory, the batch cache `~/.cache/llm-wiki`, the git directory if it is
    outside this folder (see Revision history), and the skill folder (`{{SKILL_DIR}}`) when a tool changes
    (AGENTS.md §12);

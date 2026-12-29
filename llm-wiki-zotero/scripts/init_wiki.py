@@ -82,7 +82,8 @@ def installed_skill():
 def zotero_library():
     """'user:<id>' of the local Zotero library, read from the local API, or exit with advice."""
     try:
-        with urllib.request.urlopen("http://localhost:23119/api/users/0/items/top?limit=1", timeout=10) as r:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # address and no proxy: as in zot.py
+        with opener.open("http://127.0.0.1:23119/api/users/0/items/top?limit=1", timeout=10) as r:
             items = json.load(r)
     except OSError as e:
         sys.exit(f"Could not reach Zotero's local API ({e}). Start Zotero 7+ and enable Settings → Advanced → "

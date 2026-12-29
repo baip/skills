@@ -190,6 +190,29 @@ ANNS = [{"key": "AN1", "data": {"itemType": "annotation", "annotationType": "hig
 
 ORIG_LIBVER = zot.library_version
 
+# ---- Zotero is called on 127.0.0.1 (it does not listen on ::1), and never through a proxy -----
+import socket  # noqa: E402
+_dialled, _real_connect, _real_proxy = [], socket.create_connection, os.environ.get("http_proxy")
+
+
+def _refuse(address, *a, **k):
+    _dialled.append(address)
+    raise ConnectionRefusedError("test")
+
+
+os.environ["http_proxy"] = "http://proxy.invalid:9"
+socket.create_connection = _refuse
+try:
+    zot.citekey({"key": "K", "data": {}})  # Better BibTeX: an unreachable server means no key
+    try:
+        ORIG_LIBVER()
+    except SystemExit:
+        pass
+finally:
+    socket.create_connection = _real_connect
+    os.environ.pop("http_proxy") if _real_proxy is None else os.environ.update(http_proxy=_real_proxy)
+check("zotero: both APIs are dialled directly on 127.0.0.1", _dialled == [("127.0.0.1", 23119)] * 2)
+
 
 def fake(item, children, anns):
     zot.library_version = lambda: 1

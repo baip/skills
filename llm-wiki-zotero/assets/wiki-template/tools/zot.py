@@ -2,7 +2,7 @@
 """Read-only access to the local Zotero library for the wiki agent.
 
 Policy (AGENTS.md §2.1): the wiki never modifies Zotero, whatever the API allows. This client
-sends only GET requests to the local API (http://localhost:23119/api/), plus one read-only
+sends only GET requests to the local API (http://127.0.0.1:23119/api/), plus one read-only
 Better BibTeX JSON-RPC method (item.citationkey). It never touches zotero.sqlite. Full text and rendered
 pages go to a temp directory outside the wiki. The only wiki writes are `stamp`, which records a
 provenance fingerprint in a source page's frontmatter.
@@ -44,8 +44,10 @@ from wikimeta import (FP_PARTS, FP_VERSION, PENDING, atomic_write, dependents, l
 import urllib.parse
 import urllib.request
 
-API = "http://localhost:23119/api/users/0"
-BBT = "http://localhost:23119/better-bibtex/json-rpc"
+# 127.0.0.1, not localhost: Zotero listens on IPv4 only, and Windows spends about 2 s per call trying ::1 first.
+API = "http://127.0.0.1:23119/api/users/0"
+BBT = "http://127.0.0.1:23119/better-bibtex/json-rpc"
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))  # never through a proxy
 BBT_READ_METHODS = {"item.citationkey"}  # the only RPC method this tool may call
 PENDING_HEADER = """# Pending review
 
