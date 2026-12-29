@@ -62,7 +62,7 @@ def main():
             if not f.endswith(".md"):
                 continue
             path = os.path.join(p, f)
-            text = open(path).read()
+            text = open(path, encoding="utf-8").read()
             try:
                 new, n = relink_text(text, keys, f[:-3])
             except RuntimeError as e:

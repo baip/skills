@@ -119,7 +119,7 @@ def main():
     if "\n" in a.summary or not a.summary.strip():
         sys.exit("--summary must be one nonempty line")
     vs = pages[a.parent][0]
-    text = open(vs["path"]).read()
+    text = open(vs["path"], encoding="utf-8").read()
     title = a.title or re.sub(r"^\d+[.)]\s*", "", a.section)
     try:
         parent_new, child_text = plan_split(text, a.section, a.child, a.summary.strip(), title, a.parent,

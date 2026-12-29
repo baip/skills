@@ -69,7 +69,7 @@ def zotero_pref(name):
         for prefs in glob.glob(os.path.expanduser(pattern)):
             m = re.search(r'"' + re.escape(name) + r'",\s*"([^"]*)"', open(prefs, encoding="utf-8", errors="replace").read())
             if m:
-                return m.group(1)
+                return m.group(1).replace("\\\\", "\\")  # prefs.js escapes backslashes (Windows paths)
     return ""
 
 
@@ -182,7 +182,7 @@ def ingested_keys():  # kept for relink-style callers
     src = os.path.join(WIKI, "sources")
     for f in os.listdir(src) if os.path.isdir(src) else []:
         if f.endswith(".md"):
-            m = re.search(r"^zotero_key:\s*(\w+)", open(os.path.join(src, f)).read(), re.M)
+            m = re.search(r"^zotero_key:\s*(\w+)", open(os.path.join(src, f), encoding="utf-8").read(), re.M)
             if m:
                 keys[m.group(1)] = f[:-3]
     return keys
@@ -361,14 +361,14 @@ def cmd_render(a):
     missing = [t for t in ("pdftoppm", "pdfinfo") if shutil.which(t) is None]
     if missing:
         sys.exit(f"{' and '.join(missing)} not found: install poppler (macOS: brew install poppler; Debian/Ubuntu: "
-                 "apt install poppler-utils). Without it, read the text index and record read_mode: text-index.")
+                 "apt install poppler-utils; Windows: winget install oschwartz10612.Poppler). Without it, read the text index and record read_mode: text-index.")
     pdfs = [p for p in pdf_attachments(a.key) if p[2]]
     if not pdfs:
         sys.exit(f"No PDF file found for {a.key}; `zot.py pdfpath {a.key}` shows what Zotero records.")
     if len(pdfs) > 1:
         sys.exit("Several PDFs; pass one attachment key:\n" + "\n".join(f"{k}\t{p}" for k, p, _ in pdfs))
     att, path, _ = pdfs[0]
-    info = subprocess.run(["pdfinfo", path], capture_output=True, text=True)
+    info = subprocess.run(["pdfinfo", path], capture_output=True, text=True, encoding="utf-8", errors="replace")
     m = re.search(r"^Pages:\s+(\d+)", info.stdout, re.M)
     if info.returncode or not m:
         sys.exit(f"pdfinfo could not read {path}: {(info.stderr or info.stdout).strip()}")
@@ -378,7 +378,7 @@ def cmd_render(a):
     assert not os.path.abspath(out).startswith(WIKI + os.sep), "refusing to write inside the wiki"
     os.makedirs(out, exist_ok=True)
     r = subprocess.run(["pdftoppm", "-r", str(a.dpi), "-f", str(first), "-l", str(last), "-png", path,
-                        os.path.join(out, "p")], capture_output=True, text=True)
+                        os.path.join(out, "p")], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         sys.exit(f"pdftoppm failed: {r.stderr.strip()}")
     print(f"{att}: pages {first}-{last} of {n} at {a.dpi} dpi; view each file as an image (PAGE<TAB>PATH):")
@@ -401,7 +401,7 @@ def cmd_fulltext(a):
     os.makedirs(TMP, exist_ok=True)
     out = os.path.join(TMP, f"{a.key}.txt")
     assert not os.path.abspath(out).startswith(WIKI + os.sep), "refusing to write inside the wiki"
-    with open(out, "w") as f:
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines))
     print(f"{out}  (indexed pages {ft.get('indexedPages')}/{ft.get('totalPages')}, {len(lines)} lines)")
 
@@ -586,7 +586,7 @@ def cmd_stamp(a):
             if kind == "scientific re-read":
                 deps = [e for e in review_entries(pages, name, diff, kind, today, fp) if e[0] != name]
                 queued = queue_reviews(deps, PENDING_HEADER)
-        text = open(pg["path"]).read()
+        text = open(pg["path"], encoding="utf-8").read()
         head, sep, rest = text.partition("\n---\n")
         head = re.sub(r"^(zotero_fingerprint|zotero_checked):.*\n?", "", head + "\n", flags=re.M).rstrip("\n")
         head = re.sub(r"^(zotero_uri:.*)$", lambda m: f'{m.group(1)}\nzotero_fingerprint: "{fp}"\nzotero_checked: {today}',

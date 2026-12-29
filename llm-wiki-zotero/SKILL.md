@@ -1,7 +1,7 @@
 ---
 name: llm-wiki-zotero
 description: Set up and run an LLM-maintained research wiki whose raw sources stay in the user's Zotero library (read-only, never copied), with Obsidian-style Markdown pages for sources, concepts, entities and topic syntheses, provenance fingerprints that detect Zotero changes, a review queue, lint, and claim audits. Use this whenever someone wants to turn a Zotero library or collection into a knowledge base, a literature wiki, a second brain, Karpathy-style LLM wiki or Obsidian vault built from their papers; wants an agent to read papers from Zotero and keep running notes, syntheses or a literature review up to date; or wants to upgrade the tools of an existing Zotero wiki, even if they do not say "wiki".
-compatibility: Zotero 7+ desktop with the local API enabled; Python 3.9+ (standard library only); macOS or Linux (Windows via WSL); poppler (pdftoppm) so the agent can view PDF pages; optional Better BibTeX, git and Obsidian.
+compatibility: Zotero 7+ desktop with the local API enabled; Python 3.9+ (standard library only); macOS, Linux or Windows; poppler (pdftoppm) so the agent can view PDF pages; optional Better BibTeX, git and Obsidian.
 ---
 
 # Zotero-backed LLM wiki
@@ -32,7 +32,7 @@ Check, and fix with the user, the things setup depends on:
   (Claude Code, Codex, or OpenCode with a vision-capable model). If poppler is missing, offer the install command for
   the user's platform; if they decline, or the agent cannot view images, readings are recorded as
   `read_mode: text-index`.
-- **Python 3.9+** is available as `python3`.
+- **Python 3.9+** is available as `python3` (on Windows perhaps only as `python` or `py -3`: use that name instead).
 - **This skill is installed**, not run from a temporary or one-off copy: at `~/.claude/skills/llm-wiki-zotero` (a
   symlink to a clone works, and picks up updates), or in any folder named by the environment variable
   `ZOTERO_LLM_WIKI_SKILL` (set it in the shell profile so later sessions see it too). OpenCode also finds skills in
@@ -134,6 +134,8 @@ resolve first (AGENTS.md §2.10).
 ## Files
 
 - `scripts/init_wiki.py`: create a wiki, or upgrade its tools.
+- `scripts/continue_ingestion.py`, `scripts/prune_sessions.py`: run batch phases unattended, and delete their old agent
+  sessions (macOS, Linux or WSL; not native Windows).
 - `assets/wiki-template/`: the schema, bookkeeping files and tools that a new wiki starts from. `{{…}}` placeholders are
   filled by the script.
 - `references/design-notes.md`: why the schema looks the way it does: reading rules, provenance, review propagation,

@@ -81,8 +81,8 @@ Lint checks the line format, outcome, basis length and links.
 
 ## Concurrency and file safety
 
-- `pending.md` and `reviewed.md` updates take exclusive `fcntl` locks (the ledger is written first). The lock file is in the system temp directory, keyed by path, not in
-  the (possibly cloud-synced) wiki. Locking uses `fcntl`, so the tools need macOS or Linux (on Windows, run them under WSL). They then replace the file atomically (temp file plus `os.replace`). `stamp` and `relink.py` also write atomically.
+- `pending.md` and `reviewed.md` updates take exclusive locks (the ledger is written first). The lock file is in the system temp directory, keyed by path, not in
+  the (possibly cloud-synced) wiki. Locking uses `fcntl` on macOS and Linux and `msvcrt` on Windows. They then replace the file atomically (temp file plus `os.replace`). `stamp` and `relink.py` also write atomically.
 - Locks only coordinate processes on **one machine**. Do not run tools against the same wiki from two computers at once.
 
 ## Reading PDFs (AGENTS.md §7)
@@ -96,7 +96,8 @@ Lint checks the line format, outcome, basis length and links.
   per call: `"1-20"`, `"21-40"`, …); either way counts as `rendered`.
 - An agent that cannot view images reads the text index instead and records `read_mode: text-index` (figures unseen,
   equations unverified). Never record `rendered` for a page that was not viewed as an image.
-- Rendering needs poppler (`pdftoppm`, `pdfinfo`): `brew install poppler` on macOS, `apt install poppler-utils` on Debian/Ubuntu.
+- Rendering needs poppler (`pdftoppm`, `pdfinfo`): `brew install poppler` on macOS, `apt install poppler-utils` on Debian/Ubuntu,
+  `winget install oschwartz10612.Poppler` on Windows (then open a new terminal).
 - `zot.py fulltext` writes the text index to `$TMPDIR/zotero-wiki/`, outside the wiki. `zot.py clean` deletes the rendered
   pages and text indexes; run it at the end of the interaction (AGENTS.md §8.2 step 8). A first `stamp` of a new page has
   no baseline and never queues anything.
@@ -138,7 +139,7 @@ Lint checks the line format, outcome, basis length and links.
   batch folder under `~/.cache/llm-wiki/<wiki>/`, nothing is pending: ask what to ingest.
   To run phases back to back without anyone at the keyboard, run `python3
   ~/.claude/skills/llm-wiki-zotero/scripts/continue_ingestion.py <wiki> --agent codex|claude` in a terminal (not from an
-  agent session). It starts a fresh headless session per phase with that prompt and goes on while each phase commits.
+  agent session; this script and `prune_sessions.py` need macOS, Linux or WSL). It starts a fresh headless session per phase with that prompt and goes on while each phase commits.
   After a usage limit it waits for the reset (stopping if that is more than 6 hours away) and resumes the same session.
   It stops on anything else: no commit, uncommitted changes, an error, `--max-phases`, or `--stop`, which ends it after
   the current phase.
@@ -270,7 +271,7 @@ use `tools/search.py`.
 ## Running under other coding agents
 
 Every rule is in `AGENTS.md`, which Codex and OpenCode load by themselves and Claude Code loads through `CLAUDE.md`. The
-tools are plain `python3 -I tools/…` commands, so what differs between agents is only what they are allowed to do. The
+tools are plain `python3 -I tools/…` commands (on Windows, `python` or `py -3` if there is no `python3`), so what differs between agents is only what they are allowed to do. The
 wiki needs:
 
 1. network access to `localhost:23119` (Zotero's local API, and Better BibTeX on the same port);
@@ -308,7 +309,7 @@ wiki needs:
 - **Staging:** stage the paths you changed explicitly. Leave pre-existing changes alone until the user confirms who made them
   (AGENTS.md §2.10).
 - `.gitignore` excludes OS and cloud-sync temp files, `__pycache__/`, `.obsidian/workspace*.json` and `.obsidian/graph.json` (UI state that changes on every use), and keeps the other
-  Obsidian settings.
+  Obsidian settings. `.gitattributes` keeps LF line endings on every system.
 - **Remote:** add one if you like (`git remote add origin …`). Agents commit locally and push only when asked.
 - Typical checks: `git status` (the user's hand edits), `git diff <page>`, `git log --oneline -- <page>` (a page's history).
 

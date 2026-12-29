@@ -207,7 +207,7 @@ def main():
     for n in ("index", "log", "pending", "reviewed"):
         p = os.path.join(WIKI, n + ".md")
         if os.path.exists(p):
-            specials[n] = open(p).read()
+            specials[n] = open(p, encoding="utf-8").read()
     errs, warns = [], []
 
     # identity
@@ -335,7 +335,7 @@ def changed_pages(rev):
     import subprocess
     out = set()
     for args in (["diff", "--name-only", rev, "--"], ["ls-files", "--others", "--exclude-standard", "--"]):
-        r = subprocess.run(["git", "-C", WIKI, *args, *DIRS], capture_output=True, text=True)
+        r = subprocess.run(["git", "-C", WIKI, *args, *DIRS], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode:
             sys.exit(f"--since {rev}: {r.stderr.strip()}")
         out |= {os.path.basename(p)[:-3] for p in r.stdout.split("\n") if p.endswith(".md")}

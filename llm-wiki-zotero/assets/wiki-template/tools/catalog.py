@@ -200,13 +200,13 @@ def adopt_summaries(apply):
     """Copy summaries from index.md lines into pages without a `summary:` field (one-time migration)."""
     pages = wikimeta.load_pages()
     idx = os.path.join(wikimeta.WIKI, "index.md")
-    found = index_summaries(open(idx).read()) if os.path.exists(idx) else {}
+    found = index_summaries(open(idx, encoding="utf-8").read()) if os.path.exists(idx) else {}
     n = 0
     for name, summ in sorted(found.items()):
         if name not in pages or summary_of(pages[name][0]["fields"]):
             continue
         path = pages[name][0]["path"]
-        text = open(path).read()
+        text = open(path, encoding="utf-8").read()
         fm_end = text.index("\n---", 3)
         lines = text[:fm_end].split("\n")
         at = next((i for i, ln in enumerate(lines) if ln.startswith("title:")), None)
@@ -232,7 +232,7 @@ def plan(today=None):
     for name, vs in sorted(pages.items()):
         if vs[0]["dir"] == "sources":
             continue
-        text = open(vs[0]["path"]).read()
+        text = open(vs[0]["path"], encoding="utf-8").read()
         new = fix_sources(pages, name, text)
         if new != text:
             changes.append((vs[0]["path"], new, f"{name}: sources: re-derived from the body"))
@@ -242,7 +242,7 @@ def plan(today=None):
             pages[name][0]["fields"] = wikimeta.parse_frontmatter(new)[0]
     idx = os.path.join(wikimeta.WIKI, "index.md")
     if os.path.exists(idx):
-        text = open(idx).read()
+        text = open(idx, encoding="utf-8").read()
         new = fix_index(pages, text, today)
         if new != text:
             changes.append((idx, new, "index.md: counts or line metadata regenerated"))
@@ -255,10 +255,10 @@ def main():
         return adopt_summaries(apply)
     if "--nav" in sys.argv:
         idx = os.path.join(wikimeta.WIKI, "index.md")
-        return print(nav(wikimeta.load_pages(), open(idx).read() if os.path.exists(idx) else "# Index\n"), end="")
+        return print(nav(wikimeta.load_pages(), open(idx, encoding="utf-8").read() if os.path.exists(idx) else "# Index\n"), end="")
     changes = plan()
     for path, new, label in changes:
-        old = open(path).read()
+        old = open(path, encoding="utf-8").read()
         if wikimeta.protected_text(new) != wikimeta.protected_text(old):
             print(f"SKIPPED {label}: protected text would change")
             continue

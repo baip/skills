@@ -30,11 +30,11 @@ def fm(s):
 # ---- relink discovers valid plain and quoted source identities --------------------------------
 with tempfile.TemporaryDirectory() as identity_root:
     for filename, value in [("plain", "PLAIN001"), ("double", '\"DOUBLE01\"'), ("single", "'SINGLE01'")]:
-        with open(os.path.join(identity_root, filename + ".md"), "w") as source:
+        with open(os.path.join(identity_root, filename + ".md"), "w", encoding="utf-8", newline="\n") as source:
             source.write("---\ntype: source\nzotero_key: " + value + " # identity\ncitekey: changedAlias\n---\n")
-    with open(os.path.join(identity_root, "decoy.md"), "w") as source:
+    with open(os.path.join(identity_root, "decoy.md"), "w", encoding="utf-8", newline="\n") as source:
         source.write("---\ntype: concept\n---\nA body example:\nzotero_key: DECOY001\n")
-    with open(os.path.join(identity_root, "invalid.md"), "w") as source:
+    with open(os.path.join(identity_root, "invalid.md"), "w", encoding="utf-8", newline="\n") as source:
         source.write('---\ntype: source\nzotero_key: "BROKEN01\n---\n')
     found = relink.source_keys(identity_root)
     check("relink discovers plain and both quoted YAML keys",
@@ -335,12 +335,12 @@ def queued():
 
 
 def clear_queue():
-    open(wikimeta.PENDING, "w").write(zot.PENDING_HEADER + "*(no open items)*\n")
+    open(wikimeta.PENDING, "w", encoding="utf-8", newline="\n").write(zot.PENDING_HEADER + "*(no open items)*\n")
 
 
 def set_fingerprint(path, value):
-    t = open(path).read()
-    open(path, "w").write(re.sub(r'^zotero_fingerprint: .*$', f'zotero_fingerprint: "{value}"', t, count=1, flags=re.M))
+    t = open(path, encoding="utf-8").read()
+    open(path, "w", encoding="utf-8", newline="\n").write(re.sub(r'^zotero_fingerprint: .*$', f'zotero_fingerprint: "{value}"', t, count=1, flags=re.M))
 
 
 import re  # noqa: E402
@@ -352,15 +352,15 @@ with tempfile.TemporaryDirectory() as tmp:
     for rel, text in [("sources/s1.md", S1), ("sources/s2.md", S2), ("sources/s3.md", S3), ("sources/s4.md", S4),
                       ("concepts/c1.md", CON), ("concepts/c2.md", C2), ("concepts/c3.md", C3),
                       ("topics/t1.md", TOP), ("analyses/a1.md", ANA)]:
-        open(os.path.join(tmp, rel), "w").write(text)
-    open(os.path.join(tmp, "index.md"), "w").write("# Index\n")
-    open(os.path.join(tmp, "log.md"), "w").write("# Log\n")
+        open(os.path.join(tmp, rel), "w", encoding="utf-8", newline="\n").write(text)
+    open(os.path.join(tmp, "index.md"), "w", encoding="utf-8", newline="\n").write("# Index\n")
+    open(os.path.join(tmp, "log.md"), "w", encoding="utf-8", newline="\n").write("# Log\n")
     saved = (wikimeta.WIKI, wikimeta.PENDING, zot.PENDING, wikilint.WIKI, wikimeta.REVIEWED)
     wikimeta.WIKI = wikilint.WIKI = tmp
     wikimeta.PENDING = zot.PENDING = os.path.join(tmp, "pending.md")
     wikimeta.REVIEWED = os.path.join(tmp, "reviewed.md")
     import catalog  # noqa: E402
-    open(os.path.join(tmp, "index.md"), "w").write(catalog.fix_index(wikimeta.load_pages(), "# Index\n", "2026-10-18"))
+    open(os.path.join(tmp, "index.md"), "w", encoding="utf-8", newline="\n").write(catalog.fix_index(wikimeta.load_pages(), "# Index\n", "2026-10-18"))
     try:
         STATE.update(abstract="abs", venue="J. Test", md5="m1", pos="p1")
         fake_zotero()
@@ -378,11 +378,11 @@ with tempfile.TemporaryDirectory() as tmp:
         out = run(zot.cmd_stamp, keys=["SRCAAAA1"])
         check("stamp: resolves by zotero_key", "stamped s1" in out)
         s3p = os.path.join(tmp, "sources/s3.md")
-        s3_before = open(s3p).read()
-        open(s3p, "w").write(s3_before.replace("citekey: s3", "citekey: renamedAfterReingest2025"))
+        s3_before = open(s3p, encoding="utf-8").read()
+        open(s3p, "w", encoding="utf-8", newline="\n").write(s3_before.replace("citekey: s3", "citekey: renamedAfterReingest2025"))
         out = run(zot.cmd_stamp, keys=["renamedAfterReingest2025"])
         check("stamp: resolves by a citekey that no longer matches the filename", "stamped s3" in out)
-        open(s3p, "w").write(s3_before)
+        open(s3p, "w", encoding="utf-8", newline="\n").write(s3_before)
         refused = False
         try:
             run(zot.cmd_stamp, keys=["no-such-page"])
@@ -410,16 +410,16 @@ with tempfile.TemporaryDirectory() as tmp:
         check("seq: but dependents stay queued (stamp does not clear them)", set(DEPS) <= set(queued()))
         clear_queue()
         check("seq: gate passes once reviews are done", lint_strict()[0] == 0)
-        with open(wikimeta.REVIEWED, "a") as _f:
+        with open(wikimeta.REVIEWED, "a", encoding="utf-8", newline="\n") as _f:
             _f.write("- 2026-10-26 not-affected (cause: wiki:s1@abcd1234) [[merged-away]] — page later merged into another\n")
-        with open(os.path.join(tmp, "log.md"), "a") as _f:
+        with open(os.path.join(tmp, "log.md"), "a", encoding="utf-8", newline="\n") as _f:
             _f.write("\n## [2026-10-26] fix | Merged [[merged-away]] into another page\n- history\n")
         check("lint: links in reviewed.md and log.md to a removed page are history, not errors", lint_strict()[0] == 0)
-        _idx = os.path.join(tmp, "index.md"); _old_idx = open(_idx).read()
-        open(_idx, "a").write("- [[merged-away|Gone]] — stale line\n")
+        _idx = os.path.join(tmp, "index.md"); _old_idx = open(_idx, encoding="utf-8").read()
+        open(_idx, "a", encoding="utf-8", newline="\n").write("- [[merged-away|Gone]] — stale line\n")
         _code, _out = lint_strict()
         check("lint: the same link in index.md is still a broken link", _code == 1 and "index -> [[merged-away]]" in _out)
-        open(_idx, "w").write(_old_idx)
+        open(_idx, "w", encoding="utf-8", newline="\n").write(_old_idx)
 
         STATE["pos"] = "p2"  # highlight moved; agent re-stamps WITHOUT running `changed --queue` first
         fake_zotero()
@@ -511,7 +511,7 @@ with tempfile.TemporaryDirectory() as tmp:
         zot._collect = collect_during_change
         out = run(zot.cmd_stamp, keys=["s1"])
         zot._collect = orig_collect
-        stored = wikimeta.parse_frontmatter(open(s1p).read())[0]["zotero_fingerprint"]
+        stored = wikimeta.parse_frontmatter(open(s1p, encoding="utf-8").read())[0]["zotero_fingerprint"]
         check("race: a change during collection triggers a retry", calls["n"] == 2)
         check("race: the stored fingerprint is the post-change snapshot", stored == zot.fp_string(zot.fingerprint("SRCAAAA1")))
         check("race: and the change queued the dependents", queued() == DEPS)
@@ -552,17 +552,18 @@ with tempfile.TemporaryDirectory() as tmp:
 
         # wiki-side change: stepwise propagation (concept c1 changed -> its dependents c3 and t1)
         subprocess.run(["git", "init", "-q", tmp], check=True)
+        subprocess.run(["git", "-C", tmp, "config", "core.autocrlf", "false"], check=True)  # no warnings on Windows
         subprocess.run(["git", "-C", tmp, "add", "-A"], check=True)
         subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"], check=True)
         c1p = os.path.join(tmp, "concepts/c1.md")
-        c1_text = open(c1p).read()
-        open(c1p, "w").write(c1_text.replace("updated: 2026-10-18", "updated: 2026-10-19"))
+        c1_text = open(c1p, encoding="utf-8").read()
+        open(c1p, "w", encoding="utf-8", newline="\n").write(c1_text.replace("updated: 2026-10-18", "updated: 2026-10-19"))
         out = run(review.cmd_since, rev="HEAD", queue=True)
         check("since: a frontmatter-only edit is not a content change", "0 existing page(s) with changed content" in out and queued() == [])
         def revise_c1(line):  # rewrite c1's claim line: a changed line, not an addition
-            t = open(c1p).read().rstrip("\n").split("\n")
+            t = open(c1p, encoding="utf-8").read().rstrip("\n").split("\n")
             t[-1] = line
-            open(c1p, "w").write("\n".join(t) + "\n")
+            open(c1p, "w", encoding="utf-8", newline="\n").write("\n".join(t) + "\n")
         revise_c1("A corrected claim ([[s1]] §2).")
         out = run(review.cmd_since, rev="HEAD", queue=True)
         check("since: a body edit queues the page's dependents (stepwise); t1's 'see [[c1]]' pointer is not one", queued() == ["c3"])
@@ -574,12 +575,12 @@ with tempfile.TemporaryDirectory() as tmp:
         c3_cause = wikimeta.pending_parse()[0][0][2]
         ledger_before = open(wikimeta.REVIEWED, encoding="utf-8").read() if os.path.exists(wikimeta.REVIEWED) else None
         rf = os.path.join(tmp, "screened.tsv")
-        open(rf, "w", encoding="utf-8").write(f"# screening\nc3\t{c3_cause}\tnot-affected\tc3 cites c1 only as a pointer\n"
+        open(rf, "w", encoding="utf-8", newline="\n").write(f"# screening\nc3\t{c3_cause}\tnot-affected\tc3 cites c1 only as a pointer\n"
                                               f"zz\t{c3_cause}\tnot-affected\tno such open item here\n")
         out = run(review.cmd_resolve, file=rf)
         check("resolve: a file of decisions resolves its items and names lines that matched nothing",
               queued() == [] and "resolved 1 item(s) from 2 line(s)" in out and "zz" in out)
-        open(rf, "w", encoding="utf-8").write("c3\tsome-cause\tmaybe\tx\n")
+        open(rf, "w", encoding="utf-8", newline="\n").write("c3\tsome-cause\tmaybe\tx\n")
         try:
             run(review.cmd_resolve, file=rf); bad_refused = False
         except SystemExit:
@@ -588,7 +589,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if ledger_before is None:
             os.remove(wikimeta.REVIEWED)
         else:
-            open(wikimeta.REVIEWED, "w", encoding="utf-8").write(ledger_before)
+            open(wikimeta.REVIEWED, "w", encoding="utf-8", newline="\n").write(ledger_before)
         run(review.cmd_since, rev="HEAD", queue=True)
         clear_queue()
 
@@ -616,12 +617,29 @@ with tempfile.TemporaryDirectory() as tmp:
         check("ledger: strict lint passes with a valid ledger and fails with open items", lint_strict()[0] == 1)
         run(review.cmd_done, pages=first_round, cause=None, outcome="unchanged", basis="re-read both pages against the third change")
         check("ledger: gate passes after resolution", lint_strict()[0] == 0)
-        with open(wikimeta.REVIEWED, "a") as f:
+        with open(wikimeta.REVIEWED, "a", encoding="utf-8", newline="\n") as f:
             f.write("- 2026-10-18 fine (cause: wiki:c1@x) [[t1]] — whatever was checked\n- 2026-10-18 unchanged (cause: wiki:c1@x) [[nope]] — basis long enough\n- garbage line\n")
         code, out = lint_strict()
         check("ledger: unknown outcome and malformed line are errors; a link to a missing page is history, not an error",
               code == 1 and "unknown outcome" in out and "not in the form" in out and "[[nope]]" not in out)
-        open(wikimeta.REVIEWED, "w").write(wikimeta.LEDGER_HEADER)
+        open(wikimeta.REVIEWED, "w", encoding="utf-8", newline="\n").write(wikimeta.LEDGER_HEADER)
+
+        # ---- one lock per file, however its path is spelled ----
+        if os.name == "nt":
+            other = os.path.join(os.path.dirname(tmp), os.path.basename(tmp).swapcase(), "PENDING.MD")
+        else:
+            other = os.path.join(tmp, "link", "pending.md")
+            os.symlink(tmp, os.path.dirname(other))
+        check("lock: another spelling of the path, or a link to it, takes the same lock",
+              wikimeta.lock_path(other) == wikimeta.lock_path(wikimeta.PENDING))
+        if os.name != "nt":
+            os.unlink(os.path.dirname(other))
+        key, real_realpath = wikimeta.lock_path(wikimeta.PENDING), os.path.realpath
+        os.path.realpath = lambda p, **k: ("\\\\?\\" if os.path.basename(p) == "pending.md" else "") + real_realpath(p, **k)
+        try:  # Windows may answer with this prefix while another process replaces the file
+            check("lock: the key does not depend on the state of the file itself", wikimeta.lock_path(wikimeta.PENDING) == key)
+        finally:
+            os.path.realpath = real_realpath
 
         # ---- sixth review: a missing Last-Modified-Version must not pass as a consistent snapshot ----
         import urllib.request as _ur
@@ -667,11 +685,11 @@ with tempfile.TemporaryDirectory() as tmp:
         out = run(review.cmd_since, rev="HEAD", queue=True, neutral=["c1"])
         check("since: a page named --neutral is listed but not propagated", queued() == [] and "claim-neutral" in out)
         revise_c1("A claim ([[s1]] §1).")  # back to the committed body
-        open(c1p, "a").write("\nA new claim from a new paper ([[s2]] §5).\n")
+        open(c1p, "a", encoding="utf-8", newline="\n").write("\nA new claim from a new paper ([[s2]] §5).\n")
         out = run(review.cmd_since, rev="HEAD", queue=True)
         check("since: an edit that only inserts lines is additive and not propagated",
               queued() == [] and "1 additive edit(s)" in out and "0 existing page(s) with changed content" in out)
-        open(c1p, "a").write("> [!contradiction|open] New data question the c1 claim\n")
+        open(c1p, "a", encoding="utf-8", newline="\n").write("> [!contradiction|open] New data question the c1 claim\n")
         out = run(review.cmd_since, rev="HEAD", queue=True)
         check("since: an inserted [!contradiction] callout still propagates", queued() == ["c3"])
         clear_queue()
@@ -682,8 +700,8 @@ with tempfile.TemporaryDirectory() as tmp:
         revise_c1("A locator fix ([[s1]] §4.1).")
         import catalog  # noqa: E402
         c3p = os.path.join(tmp, "concepts/c3.md")
-        c3_text = open(c3p).read()
-        open(c3p, "w").write(c3_text.replace("sources: [s3]", "sources: [s3, s2]"))
+        c3_text = open(c3p, encoding="utf-8").read()
+        open(c3p, "w", encoding="utf-8", newline="\n").write(c3_text.replace("sources: [s3]", "sources: [s3, s2]"))
         code, out = lint_strict()
         check("catalog: a stale sources: list is reported", code == 1 and "catalog" in out)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -691,9 +709,9 @@ with tempfile.TemporaryDirectory() as tmp:
             catalog.main()
             sys.argv = old_argv
         check("catalog: --apply re-derives sources: from the body",
-              wikimeta.parse_frontmatter(open(c3p).read())[0]["sources"] == ["s3"])
+              wikimeta.parse_frontmatter(open(c3p, encoding="utf-8").read())[0]["sources"] == ["s3"])
         check("catalog: abbreviations", catalog.abbrev("Force Fields/Machine Learning/Active learning") == "FF/ML/Active learning")
-        _idx_text = open(os.path.join(tmp, "index.md")).read()
+        _idx_text = open(os.path.join(tmp, "index.md"), encoding="utf-8").read()
         check("catalog: index lines are generated from summary: fields, sources displayed as 'Author year, title'",
               "- [[s1|Doe 2021, Source s1]] — Summary of s1. · C · full" in _idx_text and
               "- [[c1]] — c1 summary · 2 sources" in _idx_text)
@@ -720,11 +738,11 @@ with tempfile.TemporaryDirectory() as tmp:
         # ---- part notes: a long source page split into parts stays one identity ----
         import split  # noqa: E402
         s3p = os.path.join(tmp, "sources/s3.md")
-        _s3 = open(s3p).read()
+        _s3 = open(s3p, encoding="utf-8").read()
         _s3_new = _s3.replace("## Results and claims\nOwn results.\n", "## Results and claims\nOwn results.\n\n### Chapter 2\nA long chapter ([[s3]] p. 9).\n")
         _pn, _cn = split.plan_split(_s3_new, "Chapter 2", "s3--chapter-2", "Chapter 2 notes.", "Chapter 2", "s3", "2026-11-01")
-        open(s3p, "w").write(_pn)
-        open(os.path.join(tmp, "sources/s3--chapter-2.md"), "w").write(_cn)
+        open(s3p, "w", encoding="utf-8", newline="\n").write(_pn)
+        open(os.path.join(tmp, "sources/s3--chapter-2.md"), "w", encoding="utf-8", newline="\n").write(_cn)
         _pf = parse_frontmatter(_cn)[0]
         check("part note: type source-part, part_of the source, moved text under ## Notes",
               _pf.get("type") == "source-part" and _pf.get("part_of") == "s3" and "## Notes\n\nA long chapter" in _cn)
@@ -742,7 +760,7 @@ with tempfile.TemporaryDirectory() as tmp:
         wikilint.check_fields("s3--chapter-2", _pf, _e)
         check("part note: lint accepts the part-note frontmatter", _e == [])
         os.remove(os.path.join(tmp, "sources/s3--chapter-2.md"))
-        open(s3p, "w").write(_s3)
+        open(s3p, "w", encoding="utf-8", newline="\n").write(_s3)
         # ---- bounded lint output and cited-sentence review ----
         sys.argv, _old = ["wikilint.py", "--since", "HEAD"], sys.argv
         with contextlib.redirect_stdout(io.StringIO()) as _buf:
@@ -753,7 +771,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.argv = _old
         check("lint --since: warnings are counted by category and detailed only for changed pages",
               "warnings by category:" in _buf.getvalue() and "details below" in _buf.getvalue())
-        with open(wikimeta.PENDING, "a") as f:
+        with open(wikimeta.PENDING, "a", encoding="utf-8", newline="\n") as f:
             f.write("- [ ] [[c3]] test item (cause: wiki:c1@abcd1234)\n")
         out = run(review.cmd_list, context=True)
         check("review list --context prints the lines that cite the changed page", "[[c1]]" in out and "Extends the idea" in out)
@@ -766,17 +784,17 @@ with tempfile.TemporaryDirectory() as tmp:
               "s9": [dict(dir="sources", body="`every universal model is short-ranged`", fields={})]}
         check("restated: phrase found across a line break, not in Related lists, code or the corrected page itself",
               review.restating_pages(rp, "c9", ["every universal model is short-ranged"]) == {"t9": "every universal model is short-ranged"})
-        open(c1p, "a").write("Restated elsewhere.\n")
-        open(os.path.join(tmp, "concepts/c3.md"), "a").write("A claim that was Restated Elsewhere here.\n")
+        open(c1p, "a", encoding="utf-8", newline="\n").write("Restated elsewhere.\n")
+        open(os.path.join(tmp, "concepts/c3.md"), "a", encoding="utf-8", newline="\n").write("A claim that was Restated Elsewhere here.\n")
         out = run(review.cmd_restated, page="c1", phrase=["restated elsewhere"], reason="test")
         check("restated: queues the restating page with a cause naming the corrected page",
               queued() == ["c3"] and all(c.startswith("wiki:c1@") for _, _, c in wikimeta.pending_parse()[0]))
         run(review.cmd_done, pages=["c3"], cause=None, outcome="corrected", basis="restatement brought in line with c1")
 
-        with open(wikimeta.PENDING, "a") as f:
+        with open(wikimeta.PENDING, "a", encoding="utf-8", newline="\n") as f:
             f.write("- [ ] [[c1|Concept one]] aliased item\n")
         check("queue: aliased item is recognized", queued() == ["c1"])
-        with open(wikimeta.PENDING, "a") as f:
+        with open(wikimeta.PENDING, "a", encoding="utf-8", newline="\n") as f:
             f.write("- [ ] c1 without a wikilink\n- [x] [[t1]] done\n")
         code, out = lint_strict()
         check("queue: malformed open item is an error", "open item not in the form" in out and code == 1)
@@ -910,11 +928,11 @@ try:
     os.makedirs(_tmpl)
     for _n in wikilint.TOOLS:
         for _d in (os.path.join(_wiki, "tools"), _tmpl):
-            open(os.path.join(_d, _n), "w").write(f"# {_n}\n")
+            open(os.path.join(_d, _n), "w", encoding="utf-8", newline="\n").write(f"# {_n}\n")
     _w = []
     wikilint.check_tools(_wiki, _w, _tmpl)
     check("tools: identical to the installed skill, no warning", _w == [])
-    open(os.path.join(_wiki, "tools", "zot.py"), "a").write("# local edit\n")
+    open(os.path.join(_wiki, "tools", "zot.py"), "a", encoding="utf-8", newline="\n").write("# local edit\n")
     _w = []
     wikilint.check_tools(_wiki, _w, _tmpl)
     check("tools: a tool edited in the wiki is flagged", [m for _, m in _w] and "tools/zot.py" in _w[0][1] and len(_w) == 1)
@@ -943,7 +961,7 @@ try:
     for _d, _n, _ago in (("sources", "old", 5 * 86400), ("sources", "new", 3600), ("concepts", "c", 7200)):
         os.makedirs(os.path.join(_t, _d), exist_ok=True)
         _f = os.path.join(_t, _d, f"{_n}.md")
-        open(_f, "w").write("# x\n")
+        open(_f, "w", encoding="utf-8", newline="\n").write("# x\n")
         os.utime(_f, (_now - _ago, _now - _ago))
     _st = "Documents\n  Total:    2 files indexed\n  Updated:  1d ago\nRun 'qmd embed' (26 unique hashes need vectors)\n"
     _r = _search.index_age(_t, _st, _now)

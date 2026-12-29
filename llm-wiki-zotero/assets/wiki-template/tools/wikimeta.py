@@ -8,11 +8,24 @@ quotes, and double quotes accept the escapes in DQ_ESCAPES. Anything else (block
 other escapes) is reported as an error rather than guessed.
 """
 import contextlib
-import fcntl
+import errno
 import hashlib
 import os
 import re
+import sys
 import tempfile
+import time
+
+try:  # file locks: fcntl on macOS and Linux, msvcrt on Windows
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
+
+if os.name == "nt":  # a piped Windows console defaults to the ANSI code page, which cannot print every title
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 WIKI = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIRS = ["sources", "concepts", "entities", "topics", "analyses"]
@@ -242,7 +255,7 @@ def load_pages():
         for f in sorted(os.listdir(p)) if os.path.isdir(p) else []:
             if f.endswith(".md"):
                 path = os.path.join(p, f)
-                text = open(path).read()
+                text = open(path, encoding="utf-8").read()
                 fields, body, errors = parse_frontmatter(text)
                 pages.setdefault(f[:-3], []).append(dict(dir=d, path=path, fields=fields, body=body, errors=errors))
     return pages
@@ -406,7 +419,7 @@ def atomic_write(path, text):
     """Write via a temp file in the same directory and os.replace, so readers never see a partial file."""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix="." + os.path.basename(path) + ".", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
         os.replace(tmp, path)
     except BaseException:
@@ -415,18 +428,40 @@ def atomic_write(path, text):
         raise
 
 
+def lock_path(path):
+    """The lock file for `path`: in the system temp directory (not in the Drive-synced wiki), keyed by the real folder
+    and the name, so that links to the wiki and, on Windows, other spellings (`c:\\users`, `C:\\Users`) share one lock.
+    The file itself is not resolved: Windows can answer differently while it is being replaced, and atomic_write
+    replaces this name even if it is a link."""
+    real = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    key = hashlib.sha1(os.path.normcase(real).encode()).hexdigest()[:12]
+    return os.path.join(tempfile.gettempdir(), f"zotero-wiki-{key}.lock")
+
+
 @contextlib.contextmanager
 def locked(path):
-    """Exclusive inter-process lock for read-modify-write of `path`. The lock file lives in the system temp
-    directory (not in the Drive-synced wiki), keyed by the file's absolute path."""
-    key = hashlib.sha1(os.path.abspath(path).encode()).hexdigest()[:12]
-    lock = os.path.join(tempfile.gettempdir(), f"zotero-wiki-{key}.lock")
-    with open(lock, "w") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+    """Exclusive inter-process lock for read-modify-write of `path`."""
+    with open(lock_path(path), "a+", encoding="utf-8") as fh:
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        else:
+            fh.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError as e:  # LK_LOCK gives up on a busy lock after about 10 s; keep waiting
+                    if e.errno not in (errno.EACCES, errno.EDEADLK):
+                        raise
+                    time.sleep(0.05)
         try:
             yield
         finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+            if fcntl:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            else:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 # ---------------------------------------------------------------- review queue (§4)
@@ -453,7 +488,7 @@ def pending_parse():
     if not os.path.exists(PENDING):
         return [], []
     items, problems = [], []
-    for n, line in enumerate(open(PENDING).read().splitlines(), 1):
+    for n, line in enumerate(open(PENDING, encoding="utf-8").read().splitlines(), 1):
         box = CHECKBOX.match(line)
         if not box:
             continue
@@ -496,7 +531,7 @@ def queue_reviews(entries, header, stats=None):
             stats["resolved"] = skipped
         if not lines:
             return 0
-        text = open(PENDING).read() if os.path.exists(PENDING) else header
+        text = open(PENDING, encoding="utf-8").read() if os.path.exists(PENDING) else header
         text = text.replace("*(no open items)*\n", "")
         if not text.endswith("\n"):
             text += "\n"
@@ -525,7 +560,7 @@ def ledger_parse():
     if not os.path.exists(REVIEWED):
         return [], []
     records, problems = [], []
-    for n, line in enumerate(open(REVIEWED).read().splitlines(), 1):
+    for n, line in enumerate(open(REVIEWED, encoding="utf-8").read().splitlines(), 1):
         if not line.startswith("- "):
             continue
         m = LEDGER_LINE.match(line)
@@ -562,7 +597,7 @@ def resolve_reviews(pages, cause=None, outcome=None, basis=None, date=None):
         if not os.path.exists(PENDING):
             return 0
         by_cause, kept = {}, []
-        for line in open(PENDING).read().splitlines(keepends=True):
+        for line in open(PENDING, encoding="utf-8").read().splitlines(keepends=True):
             m = PENDING_ITEM.match(line.rstrip("\n"))
             if m and m.group(1).strip() in pages:
                 c = CAUSE.search(m.group(2))
@@ -574,7 +609,7 @@ def resolve_reviews(pages, cause=None, outcome=None, basis=None, date=None):
         n = sum(len(v) for v in by_cause.values())
         if not n:
             return 0
-        ledger = open(REVIEWED).read() if os.path.exists(REVIEWED) else LEDGER_HEADER
+        ledger = open(REVIEWED, encoding="utf-8").read() if os.path.exists(REVIEWED) else LEDGER_HEADER
         if not ledger.endswith("\n"):
             ledger += "\n"
         for c in sorted(by_cause, key=lambda x: x or ""):

@@ -242,7 +242,7 @@ def report_index_age(root="."):
         print("qmd is not set up in this wiki: search with tools/search.py")
         return 2
     try:
-        status = subprocess.run(["qmd", "status"], cwd=root, capture_output=True, text=True, timeout=120).stdout
+        status = subprocess.run(["qmd", "status"], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120).stdout
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f"qmd status failed ({e}): search with tools/search.py")
         return 2

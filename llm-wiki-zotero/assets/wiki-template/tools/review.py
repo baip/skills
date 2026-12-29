@@ -81,7 +81,7 @@ def cmd_touched(a):
     for page in a.pages:
         if page not in pages:
             sys.exit(f"unknown page {page}")
-        cause = f"wiki:{page}@{wikimeta.body_hash(open(pages[page][0]['path']).read())}"
+        cause = f"wiki:{page}@{wikimeta.body_hash(open(pages[page][0]['path'], encoding='utf-8').read())}"
         entries += entries_for(pages, page, cause, a.reason)
     report(entries)
 
@@ -112,7 +112,7 @@ def cmd_restated(a):
     pages = wikimeta.load_pages()
     if a.page not in pages:
         sys.exit(f"unknown page {a.page}")
-    cause = f"wiki:{a.page}@{wikimeta.body_hash(open(pages[a.page][0]['path']).read())}"
+    cause = f"wiki:{a.page}@{wikimeta.body_hash(open(pages[a.page][0]['path'], encoding='utf-8').read())}"
     today = datetime.date.today().isoformat()
     hits = restating_pages(pages, a.page, a.phrase)
     entries = [(d, cause, f"restates a claim corrected on [[{a.page}]] ({a.reason}; phrase \"{ph}\"): re-check · {today}")
@@ -137,7 +137,7 @@ def additive(old_text, new_text):
 
 
 def git(*args):
-    return subprocess.run(["git", "-C", wikimeta.WIKI, *args], capture_output=True, text=True)
+    return subprocess.run(["git", "-C", wikimeta.WIKI, *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def cmd_since(a):
@@ -154,7 +154,7 @@ def cmd_since(a):
         if old.returncode:
             new.append(name)  # new page: nothing could have relied on it yet
             continue
-        now = open(pages[name][0]["path"]).read()
+        now = open(pages[name][0]["path"], encoding="utf-8").read()
         if wikimeta.body_hash(old.stdout) != wikimeta.body_hash(now):
             (added if additive(old.stdout, now) else changed).append(name)
     neutral = [n for n in changed if n in (getattr(a, "neutral", None) or [])]
@@ -165,7 +165,7 @@ def cmd_since(a):
         print(f"{len(added)} additive edit(s), only inserted lines, not propagated (count them in the log): {', '.join(added)}")
     entries = []
     for name in changed:
-        cause = f"wiki:{name}@{wikimeta.body_hash(open(pages[name][0]['path']).read())}"
+        cause = f"wiki:{name}@{wikimeta.body_hash(open(pages[name][0]['path'], encoding='utf-8').read())}"
         entries += entries_for(pages, name, cause, f"body changed since {a.rev}")
     print(f"{len(changed)} existing page(s) with changed content since {a.rev}: {', '.join(changed) or 'none'}")
     if new:

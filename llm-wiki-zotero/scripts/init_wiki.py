@@ -45,6 +45,10 @@ import tempfile
 import urllib.request
 
 sys.dont_write_bytecode = True
+if os.name == "nt":  # a piped Windows console defaults to the ANSI code page, which cannot print every README row
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(os.path.dirname(HERE), "assets", "wiki-template")
 TOOLS = ["zot.py", "wikimeta.py", "wikilint.py", "review.py", "catalog.py", "relink.py", "search.py", "split.py", "test_tools.py"]
@@ -83,7 +87,7 @@ def zotero_library():
 
 
 def run(cmd, cwd):
-    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=ENV)
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV)
     return p.returncode, (p.stdout + p.stderr).strip()
 
 
@@ -162,6 +166,7 @@ def create(a):
         shutil.copytree(TEMPLATE, dest, dirs_exist_ok=True, copy_function=shutil.copyfile,  # fresh modes from the umask
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
         os.replace(os.path.join(dest, "gitignore"), os.path.join(dest, ".gitignore"))  # shipped without the dot
+        os.replace(os.path.join(dest, "gitattributes"), os.path.join(dest, ".gitattributes"))
         for d in DIRS:
             os.makedirs(os.path.join(dest, d), exist_ok=True)
         git_location, git_details = git_setup(dest, kind, gitdir)
@@ -177,7 +182,7 @@ def create(a):
             left = sorted(set(re.findall(r"\{\{[A-Z_]+\}\}", text)))
             if left:
                 raise RuntimeError(f"unfilled placeholders in {rel}: {left}")
-            open(p, "w", encoding="utf-8").write(text)
+            open(p, "w", encoding="utf-8", newline="\n").write(text)
     except Exception as e:  # leave nothing half-built behind
         if existed:
             for name in os.listdir(dest):
@@ -266,7 +271,7 @@ def upgrade(a):
              f"- ~ tools/{', tools/'.join(changed)} replaced with the skill's current versions; pages and AGENTS.md untouched.\n"
              f"- Checks after the upgrade: {results[0][2]}; {results[1][2]}.\n"
              + (f"- tools/README.md rows to compare with the template: {', '.join(differ)}.\n" if differ else ""))
-    with open(log, "a", encoding="utf-8") as f:
+    with open(log, "a", encoding="utf-8", newline="\n") as f:
         f.write(entry)
     print("  log.md: fix entry appended")
     if in_git and not log_dirty:

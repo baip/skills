@@ -27,7 +27,7 @@ potentials) after six external reviews and four claim audits. Differences from t
   - every tool sets `sys.dont_write_bytecode`, so no `__pycache__` lands in a cloud-synced wiki.
   - `test_tools.py`: tests for all of the above.
 - `init_wiki.py --trailer` adds attribution lines (e.g. `Co-Authored-By:`) to its commits, as the source wiki's commits carry.
-- `gitignore` ships without its dot (some hosts drop dotfiles); `init_wiki.py` renames it.
+- `gitignore` and `gitattributes` ship without their dot (some hosts drop dotfiles); `init_wiki.py` renames them.
 
 ## The skill is the home of the tools
 
@@ -44,6 +44,7 @@ Policy (schema) changes still start in a wiki, where a real ingest or audit show
    the placeholders and neutral examples.
 2. Smoke test from the installed path: `python3 ~/.claude/skills/llm-wiki-zotero/scripts/init_wiki.py "$TMPDIR/w"
    --audience "test" --git none --library user:1` must report tool tests OK and strict lint OK; then delete it.
+   After a change to `init_wiki.py`, also run `python3 -I scripts/test_init_wiki.py`.
 3. `python3 ../package.py --list llm-wiki-zotero`, then `python3 ../package.py llm-wiki-zotero`.
 
 ## Evaluations
