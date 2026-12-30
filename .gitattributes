@@ -1,0 +1,5 @@
+# LF line endings on every OS: the skills copy these files into wikis as they are, and their tests compare bytes
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.pdf binary
