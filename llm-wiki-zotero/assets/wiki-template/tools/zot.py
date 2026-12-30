@@ -5,7 +5,8 @@ Policy (AGENTS.md §2.1): the wiki never modifies Zotero, whatever the API allow
 sends only GET requests to the local API (http://127.0.0.1:23119/api/), plus one read-only
 Better BibTeX JSON-RPC method (item.citationkey). It never touches zotero.sqlite. Full text and rendered
 pages go to a temp directory outside the wiki. The only wiki writes are `stamp`, which records a
-provenance fingerprint in a source page's frontmatter.
+provenance fingerprint in a source page's frontmatter, and the review items that `stamp` and
+`changed --queue` add to pending.md.
 
 Usage:
   zot.py status
@@ -40,14 +41,14 @@ import tempfile
 sys.dont_write_bytecode = True  # no __pycache__ inside the wiki, which may be cloud-synced
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wikimeta import (FP_PARTS, FP_VERSION, PENDING, atomic_write, dependents, load_pages,  # noqa: E402
-                      parse_fingerprint, pending_items, propagate, queue_reviews, source_states)
+                      parse_fingerprint, pending_items, propagate, queue_reviews, read_text, source_states)
 import urllib.parse
 import urllib.request
 
 # 127.0.0.1, not localhost: Zotero listens on IPv4 only, and Windows spends about 2 s per call trying ::1 first.
 API = "http://127.0.0.1:23119/api/users/0"
 BBT = "http://127.0.0.1:23119/better-bibtex/json-rpc"
-urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))  # never through a proxy
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never through a proxy
 BBT_READ_METHODS = {"item.citationkey"}  # the only RPC method this tool may call
 PENDING_HEADER = """# Pending review
 
@@ -85,7 +86,7 @@ def get(path, **params):
     if params:
         url += "?" + urllib.parse.urlencode(params)
     try:
-        with urllib.request.urlopen(url, timeout=15) as r:
+        with OPENER.open(url, timeout=15) as r:
             return json.load(r)
     except OSError as e:
         sys.exit(f"Zotero local API unreachable ({e}). Is Zotero running with "
@@ -167,7 +168,7 @@ def citekey(item, fallback=False):
                       "params": [[item["key"]]], "id": 1}).encode()
     try:
         r = urllib.request.Request(BBT, req, {"Content-Type": "application/json"})
-        with urllib.request.urlopen(r, timeout=10) as f:
+        with OPENER.open(r, timeout=10) as f:
             ck = json.load(f)["result"].get(item["key"], "")
     except (OSError, ValueError, KeyError, AttributeError):
         ck = ""
@@ -184,7 +185,7 @@ def ingested_keys():  # kept for relink-style callers
     src = os.path.join(WIKI, "sources")
     for f in os.listdir(src) if os.path.isdir(src) else []:
         if f.endswith(".md"):
-            m = re.search(r"^zotero_key:\s*(\w+)", open(os.path.join(src, f), encoding="utf-8").read(), re.M)
+            m = re.search(r"^zotero_key:\s*(\w+)", read_text(os.path.join(src, f)), re.M)
             if m:
                 keys[m.group(1)] = f[:-3]
     return keys
@@ -282,7 +283,8 @@ def cmd_item(a):
     for c in content_records(a.key, it):
         cd = c["data"]
         if cd["itemType"] == "attachment":
-            n_ann = len(get(f"/items/{c['key']}/children")) if cd.get("contentType") == "application/pdf" else 0
+            anns = get_all(f"/items/{c['key']}/children") if cd.get("contentType") == "application/pdf" else []
+            n_ann = sum(x["data"]["itemType"] == "annotation" for x in anns)
             print(f"  attachment {c['key']} | {cd.get('linkMode')} | {cd.get('contentType')} | "
                   f"{cd.get('filename') or cd.get('path') or cd.get('url', '')} | annotations={n_ann}")
         elif cd["itemType"] == "note":
@@ -291,7 +293,7 @@ def cmd_item(a):
 
 def cmd_notes(a):
     n = 0
-    for c in get(f"/items/{a.key}/children"):
+    for c in get_all(f"/items/{a.key}/children"):
         if c["data"]["itemType"] == "note":
             n += 1
             print(f"--- note {c['key']} ---\n{strip_html(c['data']['note'])}\n")
@@ -444,7 +446,7 @@ def library_version():
     A missing or non-integer header makes snapshot consistency unknowable, so it is an error, never a value
     (two missing headers must not compare equal and pass as "unchanged")."""
     try:
-        with urllib.request.urlopen(API + "/items/top?limit=1&format=keys", timeout=15) as r:
+        with OPENER.open(API + "/items/top?limit=1&format=keys", timeout=15) as r:
             raw = r.headers.get("Last-Modified-Version")
     except OSError as e:
         sys.exit(f"Zotero local API unreachable ({e}).")
@@ -585,6 +587,9 @@ def cmd_stamp(a):
         matched |= hit
         raw = snapshot(pg["fields"]["zotero_key"])
         fp = fp_string(fingerprint_from(raw))
+        text = pg["text"]  # the page that named this item and holds the baseline: it must still be the one stamped
+        if read_text(pg["path"]) != text:
+            sys.exit(f"{name} was edited by another program meanwhile, so it was not stamped: run the command again")
         stored = pg["fields"].get("zotero_fingerprint")
         queued = 0
         if stored:  # a page with no baseline at all is a first ingest: nothing can be stale yet
@@ -592,12 +597,11 @@ def cmd_stamp(a):
             if kind == "scientific re-read":
                 deps = [e for e in review_entries(pages, name, diff, kind, today, fp) if e[0] != name]
                 queued = queue_reviews(deps, PENDING_HEADER)
-        text = open(pg["path"], encoding="utf-8").read()
         head, sep, rest = text.partition("\n---\n")
         head = re.sub(r"^(zotero_fingerprint|zotero_checked):.*\n?", "", head + "\n", flags=re.M).rstrip("\n")
         head = re.sub(r"^(zotero_uri:.*)$", lambda m: f'{m.group(1)}\nzotero_fingerprint: "{fp}"\nzotero_checked: {today}',
                       head, count=1, flags=re.M)
-        atomic_write(pg["path"], head + sep + rest)
+        atomic_write(pg["path"], head + sep + rest, text)
         print(f"stamped {name}: {fp}" + (f"  (queued {queued} dependent review(s) in pending.md)" if queued else ""))
     unmatched = sorted(wanted - matched - {"ALL"})
     if unmatched:

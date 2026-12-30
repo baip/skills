@@ -248,7 +248,7 @@ def links(body):
 # ---------------------------------------------------------------- pages and states
 
 def load_pages():
-    """name -> list of dict(dir, path, fields, body, errors)."""
+    """name -> list of dict(dir, path, fields, body, errors, text), text being the page as read."""
     pages = {}
     for d in DIRS:
         p = os.path.join(WIKI, d)
@@ -257,7 +257,7 @@ def load_pages():
                 path = os.path.join(p, f)
                 text = read_text(path)
                 fields, body, errors = parse_frontmatter(text)
-                pages.setdefault(f[:-3], []).append(dict(dir=d, path=path, fields=fields, body=body, errors=errors))
+                pages.setdefault(f[:-3], []).append(dict(dir=d, path=path, fields=fields, body=body, errors=errors, text=text))
     return pages
 
 
@@ -430,20 +430,40 @@ def retry_locked(fn, *args):
     return fn(*args)
 
 
-def read_text(path):
+def read_text(path, encoding="utf-8"):
     def read():
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding=encoding) as f:
             return f.read()
     return retry_locked(read)
 
 
-def atomic_write(path, text):
-    """Write via a temp file in the same directory and os.replace, so readers never see a partial file."""
+def read_bytes(path):
+    def read():
+        with open(path, "rb") as f:
+            return f.read()
+    return retry_locked(read)
+
+
+def atomic_write(path, text, old):
+    """Write via a temp file in the same directory and os.replace, so readers never see a partial file. `old` is the
+    text from which the caller made `text`, None for a new file. If the file no longer has it, another program (an
+    editor, a sync client) wrote to it meanwhile, also while this one waited for it: then that edit stays, and this is
+    an error. A new file must not exist, not even as a link to nothing. The check and the replacement are two steps, so a
+    program that writes in the instant between them can still lose its edit: no portable call closes that gap."""
+    def replace():
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                now = f.read()
+        except FileNotFoundError:
+            now = object() if os.path.lexists(path) else None  # a link to nothing is somebody's, not a missing file
+        if now != old:
+            raise OSError(f"{path} was edited by another program meanwhile, so nothing was written to it: run the command again")
+        os.replace(tmp, path)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix="." + os.path.basename(path) + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
-        retry_locked(os.replace, tmp, path)
+        retry_locked(replace)
     except BaseException:
         with contextlib.suppress(OSError):  # never hide the first error
             retry_locked(os.unlink, tmp)
@@ -452,10 +472,14 @@ def atomic_write(path, text):
 
 def lock_path(path):
     """The lock file for `path`: in the system temp directory (not in the Drive-synced wiki), keyed by the real folder
-    and the name, so that links to the wiki and, on Windows, other spellings (`c:\\users`, `C:\\Users`) share one lock.
+    and the name, so that links to the wiki and, on Windows, other spellings (`c:\\users`, `C:\\Users`, and `\\\\?\\C:\\Users`,
+    which Codex uses) share one lock.
     The file itself is not resolved: Windows can answer differently while it is being replaced, and atomic_write
     replaces this name even if it is a link."""
-    real = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    folder = os.path.realpath(os.path.dirname(path))
+    if os.name == "nt" and folder.startswith("\\\\?\\"):
+        folder = "\\\\" + folder[8:] if folder[4:8].upper() == "UNC\\" else folder[4:]
+    real = os.path.join(folder, os.path.basename(path))
     key = hashlib.sha1(os.path.normcase(real).encode()).hexdigest()[:12]
     return os.path.join(tempfile.gettempdir(), f"zotero-wiki-{key}.lock")
 
@@ -553,11 +577,11 @@ def queue_reviews(entries, header, stats=None):
             stats["resolved"] = skipped
         if not lines:
             return 0
-        text = read_text(PENDING) if os.path.exists(PENDING) else header
-        text = text.replace("*(no open items)*\n", "")
+        old = read_text(PENDING) if os.path.exists(PENDING) else None
+        text = (header if old is None else old).replace("*(no open items)*\n", "")
         if not text.endswith("\n"):
             text += "\n"
-        atomic_write(PENDING, text + "".join(lines))
+        atomic_write(PENDING, text + "".join(lines), old)
         return len(lines)
 
 
@@ -622,8 +646,8 @@ def resolve_reviews(pages, cause=None, outcome=None, basis=None, date=None):
     with locked(PENDING), locked(REVIEWED):
         if not os.path.exists(PENDING):
             return 0
-        by_cause, kept = {}, []
-        for line in read_text(PENDING).splitlines(keepends=True):
+        by_cause, kept, old = {}, [], read_text(PENDING)
+        for line in old.splitlines(keepends=True):
             m = PENDING_ITEM.match(line.rstrip("\n"))
             if m and m.group(1).strip() in pages:
                 c = CAUSE.search(m.group(2))
@@ -635,7 +659,8 @@ def resolve_reviews(pages, cause=None, outcome=None, basis=None, date=None):
         n = sum(len(v) for v in by_cause.values())
         if not n:
             return 0
-        ledger = read_text(REVIEWED) if os.path.exists(REVIEWED) else LEDGER_HEADER
+        old_ledger = read_text(REVIEWED) if os.path.exists(REVIEWED) else None
+        ledger = LEDGER_HEADER if old_ledger is None else old_ledger
         # Only lines with this basis can hold the same record. Parsing just those keeps `review.py resolve`, which
         # calls this once per line of its file, fast on a ledger of many thousand records.
         basis = basis.strip()
@@ -654,11 +679,11 @@ def resolve_reviews(pages, cause=None, outcome=None, basis=None, date=None):
                 plist = ", ".join(f"[[{p}]]" for p in new)
                 lines += f"- {date} {outcome} (cause: {c or 'none'}) {plist} — {basis}\n"
         if lines:
-            atomic_write(REVIEWED, ledger + ("" if ledger.endswith("\n") else "\n") + lines)
+            atomic_write(REVIEWED, ledger + ("" if ledger.endswith("\n") else "\n") + lines, old_ledger)
         text = "".join(kept)
         if not any(PENDING_ITEM.match(l) for l in text.splitlines()) and "*(no open items)*" not in text:
             text = text.rstrip("\n") + "\n\n*(no open items)*\n"
-        atomic_write(PENDING, text)
+        atomic_write(PENDING, text, old)
         return n
 
 

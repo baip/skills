@@ -14,7 +14,7 @@ import sys
 
 sys.dont_write_bytecode = True  # no __pycache__ inside the wiki, which may be cloud-synced
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from wikimeta import DIRS, WIKI, atomic_write, in_spans, parse_frontmatter, protected_spans, protected_text  # noqa: E402
+from wikimeta import DIRS, WIKI, atomic_write, in_spans, parse_frontmatter, protected_spans, protected_text, read_text  # noqa: E402
 
 LINK = re.compile(r"\[([^\[\]\n]*?)\s*↗\]\(zotero://select/library/items/(\w+)\)")
 
@@ -44,8 +44,7 @@ def source_keys(directory):
     for filename in sorted(os.listdir(directory)):
         if not filename.endswith(".md"):
             continue
-        with open(os.path.join(directory, filename), encoding="utf-8") as source:
-            fields, _, errors = parse_frontmatter(source.read())
+        fields, _, errors = parse_frontmatter(read_text(os.path.join(directory, filename)))
         key = fields.get("zotero_key")
         if not errors and fields.get("type") == "source" and isinstance(key, str) and key:
             keys[key] = filename[:-3]
@@ -62,7 +61,7 @@ def main():
             if not f.endswith(".md"):
                 continue
             path = os.path.join(p, f)
-            text = open(path, encoding="utf-8").read()
+            text = read_text(path)
             try:
                 new, n = relink_text(text, keys, f[:-3])
             except RuntimeError as e:
@@ -72,7 +71,7 @@ def main():
                 total += n
                 print(f"{n:3d}  {d}/{f}")
                 if apply:
-                    atomic_write(path, new)
+                    atomic_write(path, new, text)
     print(f"{total} links {'rewritten' if apply else 'would be rewritten (dry run)'}")
 
 

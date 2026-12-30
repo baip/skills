@@ -119,7 +119,7 @@ def main():
     if "\n" in a.summary or not a.summary.strip():
         sys.exit("--summary must be one nonempty line")
     vs = pages[a.parent][0]
-    text = open(vs["path"], encoding="utf-8").read()
+    text = wikimeta.read_text(vs["path"])
     title = a.title or re.sub(r"^\d+[.)]\s*", "", a.section)
     try:
         parent_new, child_text = plan_split(text, a.section, a.child, a.summary.strip(), title, a.parent,
@@ -134,8 +134,25 @@ def main():
     child_path = os.path.join(wikimeta.WIKI, child_dir, a.child + ".md")
     print(f"{a.parent}: {len(text)} -> {len(parent_new)} bytes; {child_dir}/{a.child}.md: {len(child_text)} bytes")
     if a.apply:
-        wikimeta.atomic_write(child_path, child_text)
-        wikimeta.atomic_write(vs["path"], parent_new)
+        wikimeta.atomic_write(child_path, child_text, None)
+        try:
+            wikimeta.atomic_write(vs["path"], parent_new, text)
+        except OSError:  # the parent still has the section; with the new page left, a rerun would be refused
+            def remove_ours():  # only the page as written: another program may have changed it since
+                if wikimeta.read_text(child_path) != child_text:
+                    return False
+                os.remove(child_path)
+                return True
+            try:
+                removed = wikimeta.retry_locked(remove_ours)
+            except FileNotFoundError:
+                removed = True
+            except OSError:  # never hide the first error
+                removed = False
+            if not removed:
+                print(f"kept {child_path}: it was changed meanwhile, or cannot be removed. Look at it, and remove it before "
+                      "running split.py again", file=sys.stderr)
+            raise
         print("written; next: review.py since REV --neutral " + a.parent + ", then catalog.py --apply")
     else:
         print("dry run: pass --apply to write")

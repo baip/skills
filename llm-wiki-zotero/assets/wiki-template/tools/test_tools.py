@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Regression tests for the wiki tools. Stdlib only, no network: Zotero responses are faked.
 Run from the wiki root: python3 -I tools/test_tools.py  (exits 1 on failure)."""
+import argparse
+import contextlib
 import copy
+import io
 import os
 import shutil
 import tempfile
 import sys
+import types
 
 sys.dont_write_bytecode = True  # no __pycache__ inside the wiki, which may be cloud-synced
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -21,6 +25,17 @@ def check(name, cond):
     print(("ok   " if cond else "FAIL ") + name)
     if not cond:
         FAILS.append(name)
+
+
+def links_work(folder):
+    """Whether `folder` takes symbolic links: not every volume does, and setup runs these tests in the system temp folder."""
+    probe = os.path.join(folder, ".link-probe")
+    try:
+        os.symlink(folder, probe)
+    except (OSError, NotImplementedError):
+        return False
+    os.unlink(probe)
+    return True
 
 
 def fm(s):
@@ -188,11 +203,14 @@ ANNS = [{"key": "AN1", "data": {"itemType": "annotation", "annotationType": "hig
                                 "annotationPageLabel": "3", "annotationPosition": '{"pageIndex":2}'}}]
 
 
-ORIG_LIBVER = zot.library_version
-
 # ---- Zotero is called on 127.0.0.1 (it does not listen on ::1), and never through a proxy -----
+import importlib  # noqa: E402
 import socket  # noqa: E402
-_dialled, _real_connect, _real_proxy = [], socket.create_connection, os.environ.get("http_proxy")
+_dialled, _real_connect = [], socket.create_connection
+_proxies = {k: os.environ.pop(k) for k in list(os.environ) if k.lower() in ("http_proxy", "no_proxy")}
+os.environ["http_proxy"] = "http://proxy.invalid:9"
+importlib.reload(zot)  # as in a shell with a proxy and no exception for 127.0.0.1: an opener reads both when it is built
+ORIG_LIBVER = zot.library_version
 
 
 def _refuse(address, *a, **k):
@@ -200,7 +218,6 @@ def _refuse(address, *a, **k):
     raise ConnectionRefusedError("test")
 
 
-os.environ["http_proxy"] = "http://proxy.invalid:9"
 socket.create_connection = _refuse
 try:
     zot.citekey({"key": "K", "data": {}})  # Better BibTeX: an unreachable server means no key
@@ -210,8 +227,12 @@ try:
         pass
 finally:
     socket.create_connection = _real_connect
-    os.environ.pop("http_proxy") if _real_proxy is None else os.environ.update(http_proxy=_real_proxy)
+    del os.environ["http_proxy"]
+    os.environ.update(_proxies)
 check("zotero: both APIs are dialled directly on 127.0.0.1", _dialled == [("127.0.0.1", 23119)] * 2)
+
+
+REAL_GET_ALL = zot.get_all
 
 
 def fake(item, children, anns):
@@ -248,7 +269,7 @@ check("incomplete baseline -> 'incomplete', treated as a scientific change",
       zot.compare("v3", "RKJEQMJ4") == ("incomplete", [], "scientific re-read"))
 
 # ---- a standalone PDF attachment (no parent item): the item is the PDF, its children are annotations ----
-PDF_ITEM = {"key": "RKJEQMJ4", "data": {"title": "scan", "itemType": "attachment", "contentType": "application/pdf",
+PDF_ITEM = {"key": "RKJEQMJ4", "meta": {}, "data": {"title": "scan", "itemType": "attachment", "contentType": "application/pdf",
                                          "linkMode": "linked_file", "path": "/x/scan.pdf", "md5": "m1"}}
 fake(PDF_ITEM, ANNS, [])
 alone = zot.fingerprint("RKJEQMJ4")
@@ -266,6 +287,16 @@ check("standalone PDF: an edited annotation is a scientific change",
 check("standalone PDF: an old baseline without the PDF is incomplete, not a change in Zotero",
       zot.compare(zot.fp_string(dict(alone, pdf="none", ann="none")), "RKJEQMJ4") == ("incomplete", [], "scientific re-read"))
 check("standalone PDF: pdf_attachments lists the attachment itself", [p[:2] for p in zot.pdf_attachments("RKJEQMJ4")] == [("RKJEQMJ4", "/x/scan.pdf")])
+_pages = {"/items/RKJEQMJ4": PDF_ITEM, "/items/RKJEQMJ4/children": ANNS * 125}  # Zotero answers with 25 records unless asked for more
+_faked, zot.get, zot.get_all = (zot.get, zot.get_all), (lambda path, limit=25, start=0, **k: _pages.get(path, [])[start:start + limit]
+                                                        if path != "/items/RKJEQMJ4" else PDF_ITEM), REAL_GET_ALL
+with contextlib.redirect_stdout(io.StringIO()) as _out:
+    zot.cmd_item(argparse.Namespace(key="RKJEQMJ4"))
+    _pages["/items/RKJEQMJ4/children"] = [{"key": f"N{i}", "data": {"itemType": "note", "note": "n"}} for i in range(125)]
+    zot.cmd_notes(argparse.Namespace(key="RKJEQMJ4"))
+zot.get, zot.get_all = _faked
+check("standalone PDF: item counts all its annotations, not only the first page of the answer", "| annotations=125\n" in _out.getvalue())
+check("notes: all of an item's notes are printed", _out.getvalue().count("--- note ") == 125)
 fake(ITEM, [], [])
 check("an ordinary item without a PDF keeps pdf:none and stays ok",
       zot.fingerprint("RKJEQMJ4")["pdf"] == "none" and zot.compare(zot.fp_string(zot.fingerprint("RKJEQMJ4")), "RKJEQMJ4")[0] == "ok")
@@ -292,10 +323,6 @@ check("unclosed fence protects to end of file", relink.relink_text("```\n[X ↗]
 check("double-backtick inline code protected", relink.relink_text("x ``[X ↗](zotero://select/library/items/LA52H69Y)`` y", KEYS)[1] == 0)
 
 # ---- end-to-end update sequences (temp wiki + fake Zotero) -----------------------------------
-import argparse  # noqa: E402
-import contextlib  # noqa: E402
-import io  # noqa: E402
-import tempfile  # noqa: E402
 import wikimeta  # noqa: E402
 
 STATE = {}
@@ -600,72 +627,96 @@ with tempfile.TemporaryDirectory() as tmp:
         clear_queue()
 
         # wiki-side change: stepwise propagation (concept c1 changed -> its dependents c3 and t1)
-        subprocess.run(["git", "init", "-q", tmp], check=True)
-        subprocess.run(["git", "-C", tmp, "config", "core.autocrlf", "false"], check=True)  # no warnings on Windows
-        subprocess.run(["git", "-C", tmp, "add", "-A"], check=True)
-        subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"], check=True)
         c1p = os.path.join(tmp, "concepts/c1.md")
-        c1_text = open(c1p, encoding="utf-8").read()
-        open(c1p, "w", encoding="utf-8", newline="\n").write(c1_text.replace("updated: 2026-10-18", "updated: 2026-10-19"))
-        out = run(review.cmd_since, rev="HEAD", queue=True)
-        check("since: a frontmatter-only edit is not a content change", "0 existing page(s) with changed content" in out and queued() == [])
         def revise_c1(line):  # rewrite c1's claim line: a changed line, not an addition
             t = open(c1p, encoding="utf-8").read().rstrip("\n").split("\n")
             t[-1] = line
             open(c1p, "w", encoding="utf-8", newline="\n").write("\n".join(t) + "\n")
-        revise_c1("A corrected claim ([[s1]] §2).")
-        out = run(review.cmd_since, rev="HEAD", queue=True)
-        check("since: a body edit queues the page's dependents (stepwise); t1's 'see [[c1]]' pointer is not one", queued() == ["c3"])
-        check("since: the cause names the revised page", all(c.startswith("wiki:c1@") for _, _, c in wikimeta.pending_parse()[0]))
-        out = run(review.cmd_screen, rev="HEAD", max_lines=8)
-        check("screen: prints the cause's changed lines once, then each dependent with its citing lines",
-              out.count("+A corrected claim") == 1 and "[[c3]] cites it" in out and "[[c1]]" in out.split("[[c3]] cites it")[1]
-              and "1 open item(s) under 1 cause(s)" in out)
-        c3_cause = wikimeta.pending_parse()[0][0][2]
-        ledger_before = open(wikimeta.REVIEWED, encoding="utf-8").read() if os.path.exists(wikimeta.REVIEWED) else None
         rf = os.path.join(tmp, "screened.tsv")
-        open(rf, "w", encoding="utf-8", newline="\n").write(f"# screening\nc3\t{c3_cause}\tnot-affected\tc3 cites c1 only as a pointer\n"
-                                              f"zz\t{c3_cause}\tnot-affected\tno such open item here\n")
-        out = run(review.cmd_resolve, file=rf)
-        check("resolve: a file of decisions resolves its items and names lines that matched nothing",
-              queued() == [] and "resolved 1 item(s) from 2 line(s)" in out and "zz" in out)
-        open(rf, "w", encoding="utf-8", newline="\n").write("c3\tsome-cause\tmaybe\tx\n")
-        try:
-            run(review.cmd_resolve, file=rf); bad_refused = False
-        except SystemExit:
-            bad_refused = True
-        check("resolve: an unknown outcome is refused before anything is resolved", bad_refused)
-        if ledger_before is None:
-            os.remove(wikimeta.REVIEWED)
-        else:
-            open(wikimeta.REVIEWED, "w", encoding="utf-8", newline="\n").write(ledger_before)
-        run(review.cmd_since, rev="HEAD", queue=True)
-        clear_queue()
+        if shutil.which("git"):
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            subprocess.run(["git", "-C", tmp, "config", "core.autocrlf", "false"], check=True)  # no warnings on Windows
+            subprocess.run(["git", "-C", tmp, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"], check=True)
+            odd = os.path.join(tmp, "concepts", "stra\u00dfe-x.md")  # git quotes a name that is not ASCII, unless asked not to
+            uses = os.path.join(tmp, "concepts", "k\u00e4se-y.md")
+            open(uses, "w", encoding="utf-8", newline="\n").write("---\ntype: concept\n---\nUses [[stra\u00dfe-x]] \u00a71.\n")
+            for body in ("old", "new"):
+                open(odd, "w", encoding="utf-8", newline="\n").write(f"---\ntype: concept\n---\n{body}\n")
+                if body == "old":
+                    subprocess.run(["git", "-C", tmp, "add", "-A"], check=True)
+                    subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "odd"], check=True)
+            check("since: a page name outside ASCII is found, also by lint --since",
+                  "1 existing page(s) with changed content since HEAD: stra\u00dfe-x\n" in run(review.cmd_since, rev="HEAD", queue=False)
+                  and wikilint.changed_pages("HEAD") == {"stra\u00dfe-x"})
+            run(review.cmd_since, rev="HEAD", queue=True)
+            page, _, cause = wikimeta.pending_parse()[0][0]
+            open(rf, "w", encoding="utf-8", newline="\n").write(f"{page}\t{cause}\tunchanged\tre-read against the new text\n")
+            run(review.cmd_resolve, file=rf)
+            check("since: a review of and for such a page is queued, resolved, and not queued again", page == "k\u00e4se-y" and queued() == []
+                  and "queued 0 item(s); 1 already resolved" in run(review.cmd_since, rev="HEAD", queue=True))
+            os.remove(uses)
+            subprocess.run(["git", "-C", tmp, "reset", "-q", "HEAD~1"], check=True)
+            check("lint --since: so is a new page that git does not track", wikilint.changed_pages("HEAD") == {"stra\u00dfe-x"})
+            os.remove(odd)
+            c1_text = open(c1p, encoding="utf-8").read()
+            open(c1p, "w", encoding="utf-8", newline="\n").write(c1_text.replace("updated: 2026-10-18", "updated: 2026-10-19"))
+            out = run(review.cmd_since, rev="HEAD", queue=True)
+            check("since: a frontmatter-only edit is not a content change", "0 existing page(s) with changed content" in out and queued() == [])
+            revise_c1("A corrected claim ([[s1]] §2).")
+            out = run(review.cmd_since, rev="HEAD", queue=True)
+            check("since: a body edit queues the page's dependents (stepwise); t1's 'see [[c1]]' pointer is not one", queued() == ["c3"])
+            check("since: the cause names the revised page", all(c.startswith("wiki:c1@") for _, _, c in wikimeta.pending_parse()[0]))
+            out = run(review.cmd_screen, rev="HEAD", max_lines=8)
+            check("screen: prints the cause's changed lines once, then each dependent with its citing lines",
+                  out.count("+A corrected claim") == 1 and "[[c3]] cites it" in out and "[[c1]]" in out.split("[[c3]] cites it")[1]
+                  and "1 open item(s) under 1 cause(s)" in out)
+            c3_cause = wikimeta.pending_parse()[0][0][2]
+            ledger_before = open(wikimeta.REVIEWED, encoding="utf-8").read() if os.path.exists(wikimeta.REVIEWED) else None
+            open(rf, "w", encoding="utf-8", newline="\n").write(f"# screening\nc3\t{c3_cause}\tnot-affected\tc3 cites c1 only as a pointer\n"
+                                                  f"zz\t{c3_cause}\tnot-affected\tno such open item here\n")
+            out = run(review.cmd_resolve, file=rf)
+            check("resolve: a file of decisions resolves its items and names lines that matched nothing",
+                  queued() == [] and "resolved 1 item(s) from 2 line(s)" in out and "zz" in out)
+            open(rf, "w", encoding="utf-8", newline="\n").write("c3\tsome-cause\tmaybe\tx\n")
+            try:
+                run(review.cmd_resolve, file=rf); bad_refused = False
+            except SystemExit:
+                bad_refused = True
+            check("resolve: an unknown outcome is refused before anything is resolved", bad_refused)
+            if ledger_before is None:
+                os.remove(wikimeta.REVIEWED)
+            else:
+                open(wikimeta.REVIEWED, "w", encoding="utf-8", newline="\n").write(ledger_before)
+            run(review.cmd_since, rev="HEAD", queue=True)
+            clear_queue()
 
-        # ---- sixth review: resolutions are kept, so finished reviews are not queued again ----
-        revise_c1("Another corrected claim ([[s1]] §3).")
-        run(review.cmd_since, rev="HEAD", queue=True)
-        first_round = queued()
-        ok = True
-        try:
-            wikimeta.resolve_reviews(first_round, None, "not-affected", "")
-            ok = False
-        except ValueError:
-            pass
-        check("ledger: a resolution without a basis is refused", ok and queued() == first_round)
-        run(review.cmd_done, pages=first_round, cause=None, outcome="not-affected", basis="neither page uses the c1 claim that changed")
-        recs, probs = wikimeta.ledger_parse()
-        mine = [r for r in recs if r[2] and r[2].startswith("wiki:c1@")]
-        check("ledger: done records outcome, cause and every page", not probs and
-              sorted(p for r in mine for p in r[3]) == first_round and all(r[1] == "not-affected" for r in mine))
-        out = run(review.cmd_since, rev="HEAD", queue=True)
-        check("ledger: repeating since with the same revision queues nothing", queued() == [] and f"{len(first_round)} already resolved" in out)
-        revise_c1("A third change ([[s1]] §4).")
-        run(review.cmd_since, rev="HEAD", queue=True)
-        check("ledger: a new revision of the cause is queued again", queued() == first_round)
-        check("ledger: strict lint passes with a valid ledger and fails with open items", lint_strict()[0] == 1)
-        run(review.cmd_done, pages=first_round, cause=None, outcome="unchanged", basis="re-read both pages against the third change")
-        check("ledger: gate passes after resolution", lint_strict()[0] == 0)
+            # ---- sixth review: resolutions are kept, so finished reviews are not queued again ----
+            revise_c1("Another corrected claim ([[s1]] §3).")
+            run(review.cmd_since, rev="HEAD", queue=True)
+            first_round = queued()
+            ok = True
+            try:
+                wikimeta.resolve_reviews(first_round, None, "not-affected", "")
+                ok = False
+            except ValueError:
+                pass
+            check("ledger: a resolution without a basis is refused", ok and queued() == first_round)
+            run(review.cmd_done, pages=first_round, cause=None, outcome="not-affected", basis="neither page uses the c1 claim that changed")
+            recs, probs = wikimeta.ledger_parse()
+            mine = [r for r in recs if r[2] and r[2].startswith("wiki:c1@")]
+            check("ledger: done records outcome, cause and every page", not probs and
+                  sorted(p for r in mine for p in r[3]) == first_round and all(r[1] == "not-affected" for r in mine))
+            out = run(review.cmd_since, rev="HEAD", queue=True)
+            check("ledger: repeating since with the same revision queues nothing", queued() == [] and f"{len(first_round)} already resolved" in out)
+            revise_c1("A third change ([[s1]] §4).")
+            run(review.cmd_since, rev="HEAD", queue=True)
+            check("ledger: a new revision of the cause is queued again", queued() == first_round)
+            check("ledger: strict lint passes with a valid ledger and fails with open items", lint_strict()[0] == 1)
+            run(review.cmd_done, pages=first_round, cause=None, outcome="unchanged", basis="re-read both pages against the third change")
+            check("ledger: gate passes after resolution", lint_strict()[0] == 0)
+        else:
+            print("skip review since, review screen and lint --since tests: git is not installed")
         with open(wikimeta.REVIEWED, "a", encoding="utf-8", newline="\n") as f:
             f.write("- 2026-10-18 fine (cause: wiki:c1@x) [[t1]] — whatever was checked\n- 2026-10-18 unchanged (cause: wiki:c1@x) [[nope]] — basis long enough\n- garbage line\n")
         code, out = lint_strict()
@@ -676,13 +727,21 @@ with tempfile.TemporaryDirectory() as tmp:
         # ---- one lock per file, however its path is spelled ----
         if os.name == "nt":
             other = os.path.join(os.path.dirname(tmp), os.path.basename(tmp).swapcase(), "PENDING.MD")
-        else:
+        elif links_work(tmp):
             other = os.path.join(tmp, "link", "pending.md")
             os.symlink(tmp, os.path.dirname(other))
-        check("lock: another spelling of the path, or a link to it, takes the same lock",
-              wikimeta.lock_path(other) == wikimeta.lock_path(wikimeta.PENDING))
-        if os.name != "nt":
+        else:
+            other = None
+            print("skip lock test through a link: the temp folder takes no symbolic links")
+        if other:
+            check("lock: another spelling of the path, or a link to it, takes the same lock",
+                  wikimeta.lock_path(other) == wikimeta.lock_path(wikimeta.PENDING))
+        if other and os.name != "nt":
             os.unlink(os.path.dirname(other))
+        if os.name == "nt":
+            check("lock: so does the \\\\?\\ spelling that Codex uses",
+                  wikimeta.lock_path("\\\\?\\" + wikimeta.PENDING) == wikimeta.lock_path(wikimeta.PENDING)
+                  and wikimeta.lock_path(r"\\?\UNC\localhost\no-such\x.md") == wikimeta.lock_path(r"\\localhost\no-such\x.md"))
         key, real_realpath = wikimeta.lock_path(wikimeta.PENDING), os.path.realpath
         os.path.realpath = lambda p, **k: ("\\\\?\\" if os.path.basename(p) == "pending.md" else "") + real_realpath(p, **k)
         try:  # Windows may answer with this prefix while another process replaces the file
@@ -691,8 +750,11 @@ with tempfile.TemporaryDirectory() as tmp:
             os.path.realpath = real_realpath
 
         # ---- a file briefly held by another process (Windows raises PermissionError on replace) ----
+        import builtins
+        import split
         import time
         real_replace, real_sleep, naps = os.replace, time.sleep, []
+        real_open, real_wiki, real_argv = open, relink.WIKI, sys.argv
 
         def held(target, times):  # os.replace onto `target` fails `times` times, then works
             left = [times]
@@ -714,7 +776,7 @@ with tempfile.TemporaryDirectory() as tmp:
             before = open(wikimeta.PENDING, encoding="utf-8").read()
             os.replace = held(wikimeta.PENDING, 1)
             try:
-                wikimeta.atomic_write(wikimeta.PENDING, before + "x\n")
+                wikimeta.atomic_write(wikimeta.PENDING, before + "x\n", before)
                 failed = False
             except PermissionError:
                 failed = True
@@ -727,9 +789,9 @@ with tempfile.TemporaryDirectory() as tmp:
             wikimeta.queue_reviews([("c3", "wiki:c1@11111111", "re-check"), ("t1", "wiki:c1@11111111", "re-check")], "")
             before = open(wikimeta.PENDING, encoding="utf-8").read()
             os.replace = held(wikimeta.PENDING, 3)
-            wikimeta.atomic_write(wikimeta.PENDING, before + "x\n")
+            wikimeta.atomic_write(wikimeta.PENDING, before + "x\n", before)
             check("held file: the write waits and succeeds", open(wikimeta.PENDING, encoding="utf-8").read() == before + "x\n" and len(naps) == 3)
-            wikimeta.atomic_write(wikimeta.PENDING, before)
+            wikimeta.atomic_write(wikimeta.PENDING, before, before + "x\n")
             open(rf, "w", encoding="utf-8", newline="\n").write("".join(
                 f"{p}\twiki:c1@11111111\tunchanged\tre-read against the revised c1\n" for p in ("c3", "t1")))
             os.replace = held(wikimeta.PENDING, 10 ** 6)
@@ -745,8 +807,16 @@ with tempfile.TemporaryDirectory() as tmp:
             os.replace = held(wikimeta.REVIEWED, 10 ** 6)
             wikimeta.resolve_reviews("c3", "wiki:c1@11111111", "unchanged", "re-read against the revised c1")
             check("resolve: a rerun does not rewrite a ledger it adds nothing to", queued() == ["t1"])
+            said = []
+            for cause in (None, "wiki:c1@11111111"):
+                try:
+                    run(review.cmd_done, pages=["t1"], cause=cause, outcome="unchanged", basis="re-read against the revised c1")
+                except SystemExit as ex:
+                    said.append(str(ex))
+            check("done: stopped partway, it says how to go on: without --cause a rerun could close what was queued since",
+                  len(said) == 2 and "with --cause ID" in said[0] and "Run the same command again" in said[1] and queued() == ["t1"])
             os.replace, naps[:] = real_replace, []
-            wikimeta.atomic_write(wikimeta.PENDING, before)
+            open(wikimeta.PENDING, "w", encoding="utf-8", newline="\n").write(before)
             left = [2]
 
             def busy_open(*a, **k):  # another process is replacing the file
@@ -756,9 +826,231 @@ with tempfile.TemporaryDirectory() as tmp:
                 return open(*a, **k)
             wikimeta.open = busy_open
             check("held file: a read waits too", queued() == ["c3", "t1"] and len(naps) == 2)
+            del wikimeta.open
+            blocked, reads = {}, []
+
+            def busy_every_other_time(file, mode="r", *a, **k):
+                if mode == "r" and str(file).endswith((".md", ".tsv")):
+                    blocked[file] = not blocked.get(file)
+                    if blocked[file]:
+                        raise PermissionError(13, "Permission denied", file)
+                    reads.append(os.path.relpath(file, tmp).replace(os.sep, "/"))
+                return real_open(file, mode, *a, **k)
+
+            def tool(module, *args):
+                sys.argv = [module.__name__ + ".py", *args]
+                module.main()
+            relink.WIKI = zot.WIKI = tmp
+            with open(c1p, encoding="utf-8") as f:
+                c1_now = f.read()
+            stale = re.sub(r"(?m)^summary:.*\nsources:.*", "sources: []", c1_now)  # for catalog.py to change
+            wikimeta.atomic_write(c1p, stale, c1_now)
+            none = os.path.join(tmp, "none.tsv")
+            open(none, "w", encoding="utf-8").write("# nothing decided\n")
+            # a file that each command reads itself, and how often it is read in all: load_pages may read it before
+            for name, path, times, fn in [("wikilint", "log.md", 1, lint_strict), ("zot stamp", "sources/s1.md", 2, lambda: run(zot.cmd_stamp, keys=["s1"])), ("zot keys", "sources/s1.md", 1, zot.ingested_keys),
+                             ("catalog", "concepts/c1.md", 1, lambda: tool(catalog)), ("catalog --nav", "index.md", 1, lambda: tool(catalog, "--nav")),
+                             ("catalog --adopt-index-summaries", "index.md", 1, lambda: tool(catalog, "--adopt-index-summaries")),
+                             ("relink", "sources/s1.md", 2, lambda: tool(relink)), ("review touched", "topics/t1.md", 2, lambda: run(review.cmd_touched, pages=["t1"], reason="x")),
+                             ("review restated", "topics/t1.md", 2, lambda: run(review.cmd_restated, page="t1", phrase=["no such text"], reason="x")),
+                             ("review since", "concepts/c1.md", 2, lambda: run(review.cmd_since, rev="HEAD", queue=False)),
+                             ("review resolve", "none.tsv", 1, lambda: run(review.cmd_resolve, file=none)),
+                             ("split", "sources/s1.md", 2, lambda: tool(split, "s1", "--section", "Results and claims", "--to", "s1--results", "--summary", "x"))]:
+                if name == "review since" and not shutil.which("git"):
+                    continue
+                blocked.clear(), reads.clear()
+                builtins.open = busy_every_other_time
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        fn()
+                    waited = reads.count(path) >= times
+                except (PermissionError, SystemExit):
+                    waited = False
+                finally:
+                    builtins.open = real_open
+                check(f"held file: {name} waits for {path}", waited)
+            os.remove(none)
+            try:
+                run(review.cmd_resolve, file=none); msg = ""
+            except SystemExit as ex:
+                msg = str(ex)
+            check("resolve: a decisions file that cannot be opened is a one-line error", "nothing was resolved" in msg and "\n" not in msg)
+            wikimeta.atomic_write(c1p, c1_now, stale)
         finally:
             os.replace, time.sleep, wikimeta.RETRIES = real_replace, real_sleep, retries
+            relink.WIKI = zot.WIKI = real_wiki
+            sys.argv = real_argv
             wikimeta.__dict__.pop("open", None)
+
+        # ---- a file that another program edits after a tool has read it: the edit stays, and a rerun works ----
+        import threading
+        cause = "wiki:c1@22222222"
+        open(wikimeta.PENDING, "a", encoding="utf-8", newline="\n").write(f"- [ ] [[t1]] re-check (cause: {cause})\n")
+        with open(c1p, encoding="utf-8") as f:
+            c1_now = f.read()
+        open(c1p, "w", encoding="utf-8", newline="\n").write(re.sub(r"(?m)^sources:.*", "sources: []", c1_now))
+        def all_files():  # the wiki's files, not git's
+            out = []
+            for d, dirs, names in os.walk(tmp):
+                dirs[:] = [x for x in dirs if x != ".git"]
+                out += [os.path.join(d, n) for n in names]
+            return out
+        start = {}
+        for path in all_files():
+            with open(path, "rb") as f:
+                start[path] = f.read()
+        real_mkstemp, real_relink = tempfile.mkstemp, relink.relink_text
+        relink.WIKI = zot.WIKI = tmp
+        relink.relink_text = lambda text, keys, name=None: (text + "relinked\n", 1) if name == "c3" else (text, 0)
+        resolve = lambda: run(review.cmd_done, pages=["t1"], cause=cause, outcome="unchanged", basis="re-read against the revised c1")
+        try:
+            for name, path, fn in [
+                    ("queue", wikimeta.PENDING, lambda: wikimeta.queue_reviews([("c3", cause, "re-check")], "")),
+                    ("ledger", wikimeta.REVIEWED, resolve), ("open items", wikimeta.PENDING, resolve),
+                    ("zot stamp", s1p, lambda: run(zot.cmd_stamp, keys=["s1"])), ("catalog", c1p, lambda: tool(catalog, "--apply")),
+                    ("relink", os.path.join(tmp, "concepts", "c3.md"), lambda: tool(relink, "--apply")),
+                    ("split", s1p, lambda: tool(split, "s1", "--section", "Results and claims", "--to", "s1--results", "--summary", "x", "--apply"))]:
+                path = os.path.normpath(path)
+                # on Windows also through a handle that is open when the tool writes, and closed while it waits
+                for held_open in (False, True) if os.name == "nt" else (False,):
+                    for p in all_files():
+                        if p not in start:
+                            os.remove(p)
+                    for p, data in start.items():
+                        with open(p, "wb") as f:
+                            f.write(data)
+
+                    def edit(f, wait=0.0):
+                        time.sleep(wait)
+                        f.write("edited\n")
+                        f.close()
+
+                    def mkstemp(*a, **k):
+                        if k["prefix"] == f".{os.path.basename(path)}.":  # the tool has read the file, and is about to replace it
+                            if held_open:
+                                other.start()
+                            else:
+                                edit(open(path, "a", encoding="utf-8", newline="\n"))
+                        return real_mkstemp(*a, **k)
+                    if held_open:
+                        other = threading.Thread(target=edit, args=(open(path, "a", encoding="utf-8", newline="\n"), 0.3))
+                    tempfile.mkstemp = mkstemp
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            fn()
+                        msg = ""
+                    except (OSError, SystemExit) as ex:
+                        msg = str(ex)
+                    tempfile.mkstemp = real_mkstemp
+                    if held_open:
+                        other.join()
+                    with open(path, "rb") as f:
+                        kept = f.read() == start[path] + b"edited\n"
+                    left = [p for p in all_files() if p not in start]
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        fn()
+                    kept = kept and any("edited\n" in open(p, encoding="utf-8").read() for p in all_files())  # split moves it
+                    check(f"edited meanwhile{', by a program that held it open' if held_open else ''}: {name} keeps the edit, says so, and can run again",
+                          kept and left == [] and "edited by another program meanwhile" in msg.split("\n")[0]
+                          and len([r for r in wikimeta.ledger_parse()[0] if r[2] == cause]) == (fn is resolve))
+        finally:
+            tempfile.mkstemp, relink.relink_text, sys.argv = real_mkstemp, real_relink, real_argv
+            relink.WIKI = zot.WIKI = real_wiki
+        for p in all_files():
+            if p not in start:
+                os.remove(p)
+        for p, data in start.items():
+            with open(p, "wb") as f:
+                f.write(data)
+        open(c1p, "w", encoding="utf-8", newline="\n").write(c1_now)
+        open(wikimeta.PENDING, "w", encoding="utf-8", newline="\n").write(before)
+
+        # ---- split: when the parent cannot be written, the new page goes, unless another program changed it ----
+        s1_start, child = start[os.path.normpath(s1p)], os.path.join(tmp, "sources", "s1--results.md")
+
+        def mkstemp(*a, **k):
+            if k["prefix"] == ".s1.md.":  # the new page is written, and the parent is about to be
+                with open(child, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("mine\n")
+                with open(s1p, "a", encoding="utf-8", newline="\n") as f:
+                    f.write("edited\n")
+            return real_mkstemp(*a, **k)
+        tempfile.mkstemp, err = mkstemp, io.StringIO()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                tool(split, "s1", "--section", "Results and claims", "--to", "s1--results", "--summary", "x", "--apply")
+            msg = ""
+        except (OSError, SystemExit) as ex:
+            msg = str(ex)
+        finally:
+            tempfile.mkstemp, sys.argv = real_mkstemp, real_argv
+        mine = os.path.exists(child) and open(child, encoding="utf-8").read() == "mine\n"
+        check("split: a new page that another program changed before the rollback stays, and is named",
+              "edited by another program meanwhile" in msg and mine and child in err.getvalue())
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(child)
+        with open(s1p, "wb") as f:
+            f.write(s1_start)
+
+        # ---- stamp: a page edited while Zotero is read is not stamped, because what it names may have changed ----
+        real_hook = zot.snapshot
+
+        def hook(*a, **k):
+            zot.snapshot = real_hook
+            with open(s1p, "a", encoding="utf-8", newline="\n") as f:
+                f.write("edited\n")
+            return real_hook(*a, **k)
+        zot.snapshot = hook
+        try:
+            run(zot.cmd_stamp, keys=["s1"])
+            msg = ""
+        except SystemExit as ex:
+            msg = str(ex)
+        finally:
+            zot.snapshot = real_hook
+        with open(s1p, "rb") as f:
+            check("stamp: a page edited while Zotero is read keeps the edit and is not stamped",
+                  "edited by another program meanwhile" in msg and f.read() == s1_start + b"edited\n")
+        with open(s1p, "wb") as f:
+            f.write(s1_start)
+
+        # ---- catalog: a page edited after it was read is not rewritten from that reading ----
+        real_load, c1_stale = wikimeta.load_pages, start[os.path.normpath(c1p)]  # sources: [] for catalog.py to change
+
+        def load_then_edit():
+            pages = real_load()
+            with open(c1p, "a", encoding="utf-8", newline="\n") as f:
+                f.write("edited\n")
+            return pages
+        with open(c1p, "wb") as f:
+            f.write(c1_stale)
+        wikimeta.load_pages = load_then_edit
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                tool(catalog, "--apply")
+            msg = ""
+        except (OSError, SystemExit) as ex:
+            msg = str(ex)
+        finally:
+            wikimeta.load_pages, sys.argv = real_load, real_argv
+        with open(c1p, "rb") as f:
+            check("catalog: a page edited after it was read keeps the edit and is not rewritten",
+                  "edited by another program meanwhile" in msg and f.read() == c1_stale + b"edited\n")
+        with open(c1p, "w", encoding="utf-8", newline="\n") as f:
+            f.write(c1_now)
+
+        # ---- a new file is not written over a link to nothing, which is somebody's ----
+        if os.name != "nt" and links_work(tmp):
+            link, target = os.path.join(tmp, "concepts", "dangling.md"), os.path.join(tmp, "nowhere.md")
+            os.symlink(target, link)
+            try:
+                wikimeta.atomic_write(link, "x\n", None)
+                msg = ""
+            except OSError as ex:
+                msg = str(ex)
+            check("new file: a link to nothing is not taken for a missing file",
+                  "edited by another program meanwhile" in msg and os.path.islink(link) and not os.path.exists(target))
+            os.remove(link)
         with open(rf, encoding="utf-8") as f:
             decisions = f.read()
         open(rf, "w", encoding="utf-8", newline="\n").write(decisions.replace("t1\twiki:c1@11111111\tunchanged\tre-read against the revised c1", "t1\twiki:c1@11111111\tunchanged\tshort"))
@@ -777,6 +1069,14 @@ with tempfile.TemporaryDirectory() as tmp:
         check("resolve: a ledger that is not UTF-8 is a one-line error, not a traceback", "codec can't decode" in msg
               and queued() == ["c3", "t1"])
         open(wikimeta.REVIEWED, "wb").write(ledger)
+        for enc in ("utf-16", "cp1252"):  # as PowerShell 5.1's > and Set-Content write it
+            open(rf, "w", encoding=enc, newline="\n").write(decisions.replace("against", "\u2014 against"))
+            try:
+                run(review.cmd_resolve, file=rf); msg = ""
+            except SystemExit as ex:
+                msg = str(ex)
+            check(f"resolve: a file in {enc} is a one-line error that says to save it as UTF-8",
+                  "save it as UTF-8" in msg and "\n" not in msg and queued() == ["c3", "t1"])
         open(rf, "w", encoding="utf-8-sig", newline="\n").write(decisions)  # with a BOM, as PowerShell 5.1 writes it
         out = run(review.cmd_resolve, file=rf)
         check("resolve: a rerun closes every item and records none twice", "resolved 2 item(s) from 2 line(s)" in out
@@ -811,25 +1111,23 @@ with tempfile.TemporaryDirectory() as tmp:
         clear_queue()
 
         # ---- sixth review: a missing Last-Modified-Version must not pass as a consistent snapshot ----
-        import urllib.request as _ur
-
         class _Resp:
             def __init__(self, h): self.headers = h
             def __enter__(self): return self
             def __exit__(self, *a): return False
-        real_lv, real_open = zot.library_version, _ur.urlopen
+        real_lv, real_opener = zot.library_version, zot.OPENER
         zot.library_version = ORIG_LIBVER
         for hdr, label in (({}, "missing"), ({"Last-Modified-Version": "abc"}, "non-integer")):
-            _ur.urlopen = lambda *a, _h=hdr, **k: _Resp(_h)
+            zot.OPENER = types.SimpleNamespace(open=lambda *a, _h=hdr, **k: _Resp(_h))
             try:
                 ORIG_LIBVER()
                 refused = False
             except SystemExit:
                 refused = True
             check(f"snapshot: a {label} library version is an error, not a value", refused)
-        _ur.urlopen = lambda *a, **k: _Resp({"Last-Modified-Version": "42"})
+        zot.OPENER = types.SimpleNamespace(open=lambda *a, **k: _Resp({"Last-Modified-Version": "42"}))
         check("snapshot: a valid library version parses to an int", ORIG_LIBVER() == 42)
-        _ur.urlopen = real_open
+        zot.OPENER = real_opener
         zot.library_version = lambda: None
         try:
             zot.snapshot("SRCAAAA1")
@@ -850,17 +1148,20 @@ with tempfile.TemporaryDirectory() as tmp:
               sorted(wikimeta.propagate(fp, "c9")) == ["a9", "s9"])
         fp2 = fake_pages(s8=("sources", "x"), s9=("sources", "Quotes [[s8]] Table 1."), t9=("topics", "Cites [[s9]] Fig. 1."))
         check("propagation: a source change still chains through quoting sources", sorted(wikimeta.propagate(fp2, "s8")) == ["s9", "t9"])
-        revise_c1("A locator fix ([[s1]] §4.1).")
-        out = run(review.cmd_since, rev="HEAD", queue=True, neutral=["c1"])
-        check("since: a page named --neutral is listed but not propagated", queued() == [] and "claim-neutral" in out)
+        if shutil.which("git"):
+            revise_c1("A locator fix ([[s1]] §4.1).")
+            out = run(review.cmd_since, rev="HEAD", queue=True, neutral=["c1"])
+            check("since: a page named --neutral is listed but not propagated", queued() == [] and "claim-neutral" in out)
         revise_c1("A claim ([[s1]] §1).")  # back to the committed body
         open(c1p, "a", encoding="utf-8", newline="\n").write("\nA new claim from a new paper ([[s2]] §5).\n")
-        out = run(review.cmd_since, rev="HEAD", queue=True)
-        check("since: an edit that only inserts lines is additive and not propagated",
-              queued() == [] and "1 additive edit(s)" in out and "0 existing page(s) with changed content" in out)
+        if shutil.which("git"):
+            out = run(review.cmd_since, rev="HEAD", queue=True)
+            check("since: an edit that only inserts lines is additive and not propagated",
+                  queued() == [] and "1 additive edit(s)" in out and "0 existing page(s) with changed content" in out)
         open(c1p, "a", encoding="utf-8", newline="\n").write("> [!contradiction|open] New data question the c1 claim\n")
-        out = run(review.cmd_since, rev="HEAD", queue=True)
-        check("since: an inserted [!contradiction] callout still propagates", queued() == ["c3"])
+        if shutil.which("git"):
+            out = run(review.cmd_since, rev="HEAD", queue=True)
+            check("since: an inserted [!contradiction] callout still propagates", queued() == ["c3"])
         clear_queue()
         check("additive: a changed or deleted line is not additive, blank lines are ignored",
               not review.additive("---\n---\na\nb\n", "---\n---\na\nB\n") and
@@ -931,15 +1232,16 @@ with tempfile.TemporaryDirectory() as tmp:
         os.remove(os.path.join(tmp, "sources/s3--chapter-2.md"))
         open(s3p, "w", encoding="utf-8", newline="\n").write(_s3)
         # ---- bounded lint output and cited-sentence review ----
-        sys.argv, _old = ["wikilint.py", "--since", "HEAD"], sys.argv
-        with contextlib.redirect_stdout(io.StringIO()) as _buf:
-            try:
-                wikilint.main()
-            except SystemExit:
-                pass
-        sys.argv = _old
-        check("lint --since: warnings are counted by category and detailed only for changed pages",
-              "warnings by category:" in _buf.getvalue() and "details below" in _buf.getvalue())
+        if shutil.which("git"):
+            sys.argv, _old = ["wikilint.py", "--since", "HEAD"], sys.argv
+            with contextlib.redirect_stdout(io.StringIO()) as _buf:
+                try:
+                    wikilint.main()
+                except SystemExit:
+                    pass
+            sys.argv = _old
+            check("lint --since: warnings are counted by category and detailed only for changed pages",
+                  "warnings by category:" in _buf.getvalue() and "details below" in _buf.getvalue())
         with open(wikimeta.PENDING, "a", encoding="utf-8", newline="\n") as f:
             f.write("- [ ] [[c3]] test item (cause: wiki:c1@abcd1234)\n")
         out = run(review.cmd_list, context=True)
@@ -1101,6 +1403,21 @@ try:
     _w = []
     wikilint.check_tools(_wiki, _w, _tmpl)
     check("tools: identical to the installed skill, no warning", _w == [])
+    _left, _retries = [1], wikimeta.RETRIES
+
+    def _busy(file, mode="r", *a, **k):  # another process has a file open for a moment (Windows)
+        if _left[0] and (mode == "rb" or str(file).endswith("config.json")):
+            _left[0] -= 1
+            raise PermissionError(13, "Permission denied", file)
+        return open(file, mode, *a, **k)
+    wikimeta.open, wikimeta.RETRIES = _busy, 39
+    try:
+        _w = []
+        wikilint.check_tools(_wiki, _w, _tmpl)
+        check("tools: a tool that is briefly held is waited for, not reported", _w == [] and _left == [0])
+    finally:
+        del wikimeta.open
+        wikimeta.RETRIES = _retries
     open(os.path.join(_wiki, "tools", "zot.py"), "a", encoding="utf-8", newline="\n").write("# local edit\n")
     _w = []
     wikilint.check_tools(_wiki, _w, _tmpl)
@@ -1138,6 +1455,57 @@ try:
     check("index age: indexed and pending are read", _r["indexed"] == 2 and _r["pending"] == 26)
     _r = _search.index_age(_t, "Total: 3 files indexed\nUpdated: 1m ago\n", _now)
     check("index age: nothing changed after a recent update", _r["changed"] == 0 and _r["pending"] == 0)
+    # qmd as npm installs it on Windows, a .cmd file, and a shell script elsewhere
+    os.makedirs(os.path.join(_t, ".qmd"))
+    _qmd = os.path.join(_t, "bin", "qmd.cmd" if os.name == "nt" else "qmd")
+    os.makedirs(os.path.dirname(_qmd))
+    with open(_qmd, "w", encoding="utf-8") as _f:
+        _f.write(("" if os.name == "nt" else "#!/bin/sh\n") + "echo Total: 3 files indexed\necho Updated: 1m ago\n")
+    os.chmod(_qmd, 0o755)
+    _runs = True
+    if os.name != "nt":  # a temp folder mounted noexec (some Linux systems) cannot run the fake: setup must not fail for it
+        try:
+            subprocess.run([_qmd], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            _runs = False
+            print("skip index age tests that run a fake qmd: programs cannot run in " + tempfile.gettempdir())
+    _split = os.pathsep in os.path.dirname(_qmd)  # PATH cannot name such a folder, and its parts may be other folders
+    if _split:
+        print("skip index age tests that run a fake qmd: the temp folder's path has " + os.pathsep)
+    else:
+        _path = os.environ.get("PATH")  # a setup may run without one
+        # elsewhere only the fake, so that an installed qmd is never run; Windows finds cmd.exe for qmd.cmd by PATH too
+        os.environ["PATH"] = os.path.dirname(_qmd) + (os.pathsep + _path if os.name == "nt" and _path else "")
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as _buf:
+                _code = _search.report_index_age(_t)
+            with open(_qmd, "a", encoding="utf-8") as _f:
+                _f.write("exit 3\n")
+            with contextlib.redirect_stdout(io.StringIO()) as _buf2:
+                _failed = _search.report_index_age(_t)
+            with open(os.path.join(_t, os.path.basename(_qmd)), "w", encoding="utf-8") as _f:
+                _f.write("echo current folder\n")
+            os.remove(_qmd)
+            _cwd = os.getcwd()
+            os.chdir(_t)
+            os.environ["PATH"] = os.path.dirname(_qmd)
+            _switch = os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)  # some terminals set it, and Python 3.12+ obeys
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as _buf3:
+                    _search.report_index_age(_t)
+            finally:
+                os.chdir(_cwd)
+                if _switch is not None:
+                    os.environ["NoDefaultCurrentDirectoryInExePath"] = _switch
+        finally:
+            if _path is None:
+                del os.environ["PATH"]
+            else:
+                os.environ["PATH"] = _path
+        if _runs:
+            check("index age: qmd is found and run", _code == 0 and "3 of 3 pages indexed, 0 pages changed" in _buf.getvalue())
+            check("index age: qmd that fails is not believed", _failed == 2 and "qmd status failed" in _buf2.getvalue())
+        check("index age: qmd in the current folder, which may be a wiki, is not run", "qmd is not set up" in _buf3.getvalue())
 finally:
     shutil.rmtree(_t, ignore_errors=True)
 
