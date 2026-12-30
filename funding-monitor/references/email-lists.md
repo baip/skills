@@ -10,7 +10,7 @@ Read this during Setup (step 2), during an Audit, or when the user asks which ma
    - **Overlapping lists: offer as optional.** A list whose opportunities already arrive through a working structured channel is still worth offering as an early-warning or backup feed. Present these after the non-redundant group, say which channel overlaps, and let the user decide. Do not silently drop them, and never remove a list the user already receives.
 3. **Present a checklist.** For each recommended list give: what it carries and why it fits this user, what it adds beyond the structured channels, the sign-up link (or the finding steps when there is none), which topics to tick on the sign-up form, and the sender address to expect. Mark links that were not verified and search for the current page instead of guessing when a link fails.
 4. **The user subscribes.** Sign-up forms ask for the user's email address and consent, so the user completes them. Do not submit forms on their behalf. If a browser tool is available and the user explicitly asks you to do it, confirm the exact email address first and follow the host agent's policies at any confirmation step.
-5. **Record the channel.** Add or enable an `email` channel per list (see `references/channels.md`). If the expected sender is known, record it now. Otherwise leave `senders = []` so `scan.py plan` shows "sender not recorded", and on the next scan search all mail for the confirmation or first issue to fill it in.
+5. **Record the channel.** Add or enable an `email` channel per list (see `references/channels.md`). If the expected sender is known, record it now. Otherwise leave `senders = []` so `scan.py plan` shows "sender not recorded", and on the next scan search all mail for the organization's name. Fill in the sender from the first issue, not from a confirmation, which can come from a different address.
 6. **Suggest a mail filter.** A filter that labels these senders (and skips the inbox, if the user prefers) keeps the volume manageable. The email sweep finds them either way.
 
 ## When no sign-up link is known
@@ -26,7 +26,7 @@ Recommend the list anyway and give the user these steps, in this order. Try the 
 
 ## Catalog
 
-Verification: **V** = page loaded and matched on 2026-10-09 or 2026-10-10. **S** = link from a secondary source. **U** = no verified link, recommend the list anyway and follow "When no sign-up link is known".
+Verification: **V** = page loaded and matched on 2026-10-09 or 2026-10-10, or on the date given. **S** = link from a secondary source. **U** = no verified link, recommend the list anyway and follow "When no sign-up link is known".
 
 "Unique content" marks what a list adds beyond the structured channels in `references/sources.md`: **Unique** means it regularly carries items no structured channel delivers, **Partly** means mostly overlapping but with some list-only items, and **Overlap** means the same items arrive through a structured channel (offer as optional early warning or backup). These ratings come from what each list typically carries, not from a systematic comparison of issues, so revise a rating when the email sweep shows otherwise.
 
@@ -61,6 +61,7 @@ Verification: **V** = page loaded and matched on 2026-10-09 or 2026-10-10. **S**
 | Office of Naval Research (ONR) | naval science and technology | Partly: Broad Agency Announcement updates and special program announcements, most of which also appear on SAM.gov | **U**. No sign-up link found on onr.navy.mil on 2026-10-10. Follow "When no sign-up link is known", including asking the relevant program officer | the user's codes or divisions | record after first issue |
 | Air Force Office of Scientific Research (AFOSR) | basic research for the Air Force and Space Force | Partly: Broad Agency Announcement amendments, Young Investigator Program reminders, program officer news | **U**. The AFOSR site refused automated access on 2026-10-10. Follow "When no sign-up link is known" | the user's portfolios | record after first issue |
 | Army Research Office (ARO) and DEVCOM Army Research Laboratory (ARL) | basic and applied Army research | Partly: Broad Agency Announcement amendments, program officer news | **U**. No sign-up link found. Follow "When no sign-up link is known" | the user's program areas | record after first issue |
+| Strategic Environmental Research and Development Program (SERDP) and Environmental Security Technology Certification Program (ESTCP) | environmental restoration, munitions, coatings, and installation energy and water | Partly: funding webinars and partner-agency news alongside the solicitations that the `web-serdp-estcp` channel reads | https://serdp-estcp.mil/mailinglist (page loads **V** 2026-12-30) | n/a | record after first issue |
 
 For defense agencies, SAM.gov saved-search alerts remain the dependable route for the solicitations themselves. The office lists above add the events and previews around them.
 

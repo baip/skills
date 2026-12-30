@@ -372,6 +372,17 @@ enabled = false
 tags = ["defense"]
 
 [[channel]]
+id = "email-serdp-estcp"
+name = "SERDP and ESTCP mailing list"
+covers = "Notices of new solicitations, funding webinars, project updates, and partner-agency news from the Strategic Environmental Research and Development Program (SERDP) and the Environmental Security Technology Certification Program (ESTCP)"
+means = "email"
+senders = []
+signup = "https://serdp-estcp.mil/mailinglist"
+frequency = "as delivered"
+enabled = false
+tags = ["defense", "environment"]
+
+[[channel]]
 id = "web-doe-science"
 name = "DOE Office of Science funding page"
 covers = "All open Office of Science funding opportunity announcements (PDF links)"
@@ -423,6 +434,22 @@ agency = "Office of Naval Research"
 frequency = "weekly"
 enabled = false
 tags = ["defense"]
+
+[[channel]]
+id = "web-serdp-estcp"
+name = "SERDP and ESTCP open solicitations"
+covers = "The Open Solicitations list of the Strategic Environmental Research and Development Program (SERDP) and the Environmental Security Technology Certification Program (ESTCP), on environmental restoration, munitions, coatings, critical materials, and installation energy and water. Open each solicitation for its stage, its deadline with the time, and any change since the last digest. Then read its topics, called Statements of Need at SERDP. A browser shows them on the solicitation page, and a plain fetch finds them at https://serdp-estcp.mil/workwithus/solicitation/listing?solicitationId=<id>&program=<SERDP or ESTCP>. Open every topic that might fit, because its title says little. The icons beside each topic show who may lead it (in the raw list they come before the title, and icon_university means universities). A topic for the Department of Defense only (DoD or DoW Only in the title) needs a lead from a military service or defense agency, so treat it as collaborator-led, and keep it apart from a topic of the same name that is open to universities. The list leaves out two Open Broad Agency Announcements for white papers, which this channel does not watch: when the channel is new, tell the user about them from the SERDP row in references/sources.md. If the list cannot be read, is empty, or has an active Next button, open https://serdp-estcp.mil/workwithus in a browser tool and read its Open Solicitations there. Wait 10 seconds between requests to this site"
+means = "web"
+handler = "web"
+url = "https://serdp-estcp.mil/workwithus/listingcardresults"   # the list that https://serdp-estcp.mil/workwithus loads with JavaScript
+link_pattern = '/workwithus/solicitation\?id='
+use_section_dates = false        # the list shows release dates, and an old solicitation in it is still open
+agent_check = "always"           # deadlines and topics are on the linked pages
+agency = "SERDP and ESTCP"
+min_bucket = "possible"
+frequency = "weekly"
+enabled = false
+tags = ["defense", "environment", "energy", "materials"]
 
 [[channel]]
 id = "darpa-sitemap"
@@ -576,6 +603,34 @@ frequency = "weekly"
 min_bucket = "possible"
 enabled = false
 tags = ["physical sciences", "space", "foundation"]
+
+[[channel]]
+id = "foundation-wellcome-leap"
+name = "Wellcome Leap programs (sitemap)"
+covers = "Wellcome Leap programs in human health, with the abstract and proposal deadlines of each call. Calls are short, often weeks from launch to abstract deadline. A page says 'selected performers' before any are chosen, so go by its dates. Programs whose dates have passed are not opportunities. The posted date is the day the page was last edited, not the launch. Before listing a program, read the whole timeline on its page: scan.py may show the day a portal opens as a deadline, and when only the proposal deadline is ahead, say that the abstract stage has closed, and look on the program's page and its FAQ for whether a proposal without an abstract is accepted. If they do not say, tell the user so. When the channel is new, also open the newest programs on https://wellcomeleap.org/, because a page edited more than 60 days ago can still have an open proposal stage"
+means = "sitemap"
+handler = "sitemap"
+url = "https://wellcomeleap.org/sitemap_index.xml"
+sitemap_pattern = '/page-sitemap\d*\.xml$'
+loc_pattern = '^https://wellcomeleap\.org/programs/[a-z0-9-]+/$'
+min_matches = 10                 # 19 programs, open and past, in December 2026
+title_suffix = "| Wellcome Leap: Unconventional Projects. Funded at Scale."
+agency = "Wellcome Leap"
+frequency = "weekly"
+min_bucket = "possible"
+enabled = false
+tags = ["biomedical", "computing", "foundation"]
+
+[[channel]]
+id = "email-wellcome-leap"
+name = "Wellcome Leap updates"
+covers = "Updates from Wellcome Leap. The sign-up page does not say whether they announce calls"
+means = "email"
+senders = []
+signup = "https://wellcomeleap.org/newsletter-sign-up/"
+frequency = "as delivered"
+enabled = false
+tags = ["biomedical", "computing", "foundation"]
 
 # Named programs: foundations, societies and companies. Selection and eligibility notes are in
 # references/foundations.md. A site that blocks scripts is a rendered page watch when the agent's
