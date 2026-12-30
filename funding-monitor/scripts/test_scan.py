@@ -722,6 +722,202 @@ class Sitemap(Base):
         _, summary, items = self.run_scan(profile(ch))
         self.assertEqual((items, summary["agent_checks"], summary["partly_failed_channels"]), ([], [], []))
 
+    def due_page(self, day, code=200):
+        PAGES["/awards/a/"] = (code, page("Award A", f"<p>Abstract deadline: March {day}, 2027</p>" + FILLER))
+
+    def test_edited_page_that_fails_is_retried_without_report_updates(self):
+        """The edit may bring a new deadline, so it must not be lost with the failed fetch."""
+        for old_state in (False, True):  # an older version did not keep page_mods
+            (self.dir / "state.json").unlink(missing_ok=True)
+            ch = self.site(True)
+            self.edit("2027-01-08T10:00:00Z")
+            self.due_page(5)
+            self.assertEqual(len(self.run_scan(profile(ch))[2]), 1)
+            if old_state:
+                state = self.state()
+                del state["page_mods"]
+                (self.dir / "state.json").write_text(json.dumps(state))
+            self.edit("2027-01-10T23:00:00Z")
+            self.due_page(25, 500)
+            with mock.patch.object(scan.time, "sleep"):
+                _, summary, items = self.run_scan(profile(ch))
+            self.assertEqual((items, summary["partly_failed_channels"]), ([], ["s"]))
+            self.assertEqual([e["reason"] for e in summary["agent_checks"]],
+                             [f"1 new or edited pages could not be fetched: {BASE}/awards/a/"])
+            self.due_page(25)
+            _, summary, items = self.run_scan(profile(ch))
+            self.assertEqual([r["new_dates"] for r in items], [["2027-03-25"]])
+            self.assertEqual((summary["agent_checks"], summary["partly_failed_channels"]), ([], []))
+            self.assertEqual(self.run_scan(profile(ch))[2], [])
+
+    def test_edited_page_that_keeps_failing_is_given_up_without_report_updates(self):
+        for code, handed in ((500, [1, 1, 1, 0]), (404, [1, 0, 0, 0])):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            ch = self.site(True)
+            self.edit("2027-01-08T10:00:00Z")
+            self.due_page(5)
+            self.run_scan(profile(ch))
+            self.edit("2027-01-10T08:00:00Z")
+            self.due_page(5, code)
+            with mock.patch.object(scan.time, "sleep"):
+                got = [self.run_scan(profile(ch))[1] for _ in range(4)]
+            self.assertEqual([len(s["agent_checks"]) for s in got], handed, code)
+            self.assertEqual([len(s["partly_failed_channels"]) for s in got], [1, 1, 0, 0] if code == 500 else [0] * 4)
+            self.assertNotIn("page_tries", self.state())
+            self.due_page(5)  # it answers again with the date it had: no news
+            self.assertEqual(self.run_scan(profile(ch))[2], [])
+
+    def test_edit_that_an_older_version_failed_to_read_is_read_after_the_window(self):
+        ch = self.site(True)
+        self.edit("2027-01-02T10:00:00Z")
+        self.due_page(5)
+        self.run_scan(profile(ch), days=60)
+        state = self.state()
+        del state["page_mods"]
+        state["seen"] = {u: "2027-01-02T12:00:00" for u in state["seen"]}
+        (self.dir / "state.json").write_text(json.dumps(state))
+        self.edit("2027-01-03T10:00:00Z")
+        self.due_page(25)
+        self.assertEqual([r["new_dates"] for r in self.run_scan(profile(ch), days=2)[2]], [["2027-03-25"]])
+        self.assertEqual(self.run_scan(profile(ch), days=2)[2], [])
+
+    def test_every_failed_page_is_named(self):
+        ch = self.site(True)
+        paths = [f"/awards/{i}/" for i in range(8)]
+        PAGES["/page-sitemap.xml"] = (200, sitemap([(p, self.RECENT) for p in paths], cdata=True))
+        PAGES.update({p: (404, "gone") for p in paths})
+        [check] = self.run_scan(profile(ch))[1]["agent_checks"]
+        self.assertTrue(all(BASE + p in check["reason"] for p in paths))
+
+    def test_page_merged_into_another_record_does_not_hold_back_the_others(self):
+        ch = self.site(True, max_pages=1)
+        PAGES["/feed"] = (200, f"""<rss><channel><item><title>Call DE-FOA-0001101</title><link>{BASE}/f/1</link>
+            <description>DE-FOA-0001101</description><pubDate>Fri, 08 Jan 2027 10:00:00 GMT</pubDate></item></channel></rss>""")
+        due = "<p>Deadline: March {}, 2027</p>" + FILLER
+        for p in ("DE-FOA-0001101", "DE-FOA-0001102"):
+            PAGES[f"/awards/{p}/"] = (200, page(f"Notice {p}", due.format(5)))
+
+        def edit(mod):
+            PAGES["/page-sitemap.xml"] = (200, sitemap([("/awards/DE-FOA-0001101/", "2027-01-09T10:00:00Z"), ("/awards/DE-FOA-0001102/", mod)], cdata=True))
+        edit("2027-01-08T10:00:00Z")
+        prof = profile(channel("f", "/feed", handler="rss"), ch)
+        for _ in range(2):
+            self.run_scan(prof)
+        self.assertNotIn(f"web:{BASE}/awards/DE-FOA-0001101/", self.state()["seen"])  # it was merged into the feed's item
+        PAGES["/awards/DE-FOA-0001102/"] = (200, page("Notice DE-FOA-0001102", due.format(25)))
+        edit("2027-01-09T09:00:00Z")
+        _, summary, items = self.run_scan(prof)
+        self.assertEqual(([r["new_dates"] for r in items], summary["partly_failed_channels"]), ([["2027-03-25"]], []))
+
+    def test_undated_page_merged_into_another_record_does_not_hold_back_the_others(self):
+        for flag in (False, True):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            ch = self.site(True, report_updates=flag, max_pages=1)
+            PAGES["/feed"] = (200, f"""<rss><channel><item><title>Call DE-FOA-0001101</title><link>{BASE}/f/1</link>
+                <pubDate>Fri, 08 Jan 2027 10:00:00 GMT</pubDate></item></channel></rss>""")
+            PAGES["/awards/m/"] = (200, page("Notice DE-FOA-0001101", FILLER))
+            self.due_page(5)
+
+            def edit(mod):
+                PAGES["/page-sitemap.xml"] = (200, sitemap([("/awards/m/", ""), ("/awards/a/", mod)], cdata=True).replace("<lastmod><![CDATA[]]></lastmod>", ""))
+            edit("2027-01-08T10:00:00Z")
+            prof = profile(channel("f", "/feed", handler="rss"), ch)
+            for _ in range(2):
+                self.run_scan(prof)
+            self.assertNotIn(f"web:{BASE}/awards/m/", self.state()["seen"])
+            self.due_page(25)
+            edit("2027-01-09T09:00:00Z")
+            _, summary, items = self.run_scan(prof)
+            self.assertEqual(([r["new_dates"] for r in items], summary["partly_failed_channels"]), ([["2027-03-25"]], []), flag)
+
+    def test_edited_page_left_out_by_max_pages_is_handed_over(self):
+        """Its new deadline can pass before its turn. New pages that wait are only counted."""
+        for flag in (False, True):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            ch = self.site(True, report_updates=flag, max_pages=1)
+            self.due_page(5)
+            self.edit("2027-01-08T10:00:00Z")
+            self.run_scan(profile(ch))
+            PAGES.update({p: (200, page("Page " + p, FILLER)) for p in ("/awards/b/", "/awards/c/")})
+            PAGES["/page-sitemap.xml"] = (200, sitemap([("/awards/a/", "2027-01-09T10:00:00Z"), ("/awards/b/", self.RECENT), ("/awards/c/", self.RECENT)], cdata=True))
+            _, summary, _ = self.run_scan(profile(ch))
+            self.assertEqual([c["reason"] for c in summary["agent_checks"]], [f"1 edited pages were left out by max_pages: {BASE}/awards/a/"])
+
+    def test_deadline_of_a_merged_page_that_failed_first_is_reported(self):
+        ch = self.site(True)
+        PAGES["/feed"] = (200, f"""<rss><channel><item><title>Call DE-FOA-0001101</title><link>{BASE}/f/1</link>
+            <pubDate>Fri, 08 Jan 2027 10:00:00 GMT</pubDate></item></channel></rss>""")
+        PAGES["/awards/a/"] = (500, "busy")
+        prof = profile(channel("f", "/feed", handler="rss"), ch)
+        with mock.patch.object(scan.time, "sleep"):
+            self.run_scan(prof)
+        PAGES["/awards/a/"] = (200, page("Notice DE-FOA-0001101", "<p>Deadline: March 5, 2027</p>" + FILLER))
+        self.assertEqual([r.get("new_dates") for r in self.run_scan(prof)[2]], [["2027-03-05"]])
+        self.assertEqual(self.run_scan(prof)[2], [])
+
+    def test_new_page_is_read_before_edited_ones_with_report_updates(self):
+        ch = self.site(True, report_updates=True, max_pages=1)
+        PAGES.update({p: (200, page("Page " + p, FILLER)) for p in ("/awards/a/", "/awards/b/")})
+        self.edit("2027-01-08T10:00:00Z")
+        self.run_scan(profile(ch))
+        got = []
+        for hour in (10, 11, 12):  # a is edited before each scan, and b is new and older
+            PAGES["/page-sitemap.xml"] = (200, sitemap([("/awards/a/", f"2027-01-09T{hour}:00:00Z"), ("/awards/b/", "2027-01-07T10:00:00Z")], cdata=True))
+            got += [r["url"][-2] for r in self.run_scan(profile(ch))[2]]
+        self.assertEqual(got, ["b", "a", "a"])
+
+    def test_error_on_an_unedited_page_is_no_news_without_report_updates(self):
+        """Neither with an older state file, nor when the same lastmod is written in another way."""
+        for old_state, again in ((False, self.RECENT), (True, self.RECENT), (False, "2027-01-08T05:00:00-05:00")):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            ch = self.site(True)
+            self.edit(self.RECENT)
+            self.due_page(5)
+            self.run_scan(profile(ch))
+            if old_state:
+                state = self.state()
+                del state["page_mods"]
+                (self.dir / "state.json").write_text(json.dumps(state))
+            self.edit(again)
+            PAGES["/awards/a/"] = (429, "later")
+            _, summary, items = self.run_scan(profile(ch))
+            self.assertEqual((items, summary["agent_checks"], summary["partly_failed_channels"]), ([], [], []))
+
+    def test_new_page_is_read_before_edited_ones(self):
+        """A batch edit of reported pages must not hold back a page that was never reported, and when every
+        lastmod changes before each scan, the edited pages take turns."""
+        ch = self.site(True)
+        PAGES.update({f"/awards/{i}/": (200, page(f"Page {i}", "<p>Deadline: March 5, 2027</p>" + FILLER)) for i in range(5)})
+
+        def edit(n, mod, *more):
+            PAGES["/page-sitemap.xml"] = (200, sitemap([(f"/awards/{i}/", mod) for i in range(n)] + list(more), cdata=True))
+        edit(4, "2027-01-05T10:00:00Z")
+        self.assertEqual(len(self.run_scan(profile(ch))[2]), 4)
+        ch["max_pages"] = 2
+        edit(4, "2027-01-09T10:00:00Z", ("/awards/4/", "2027-01-08T10:00:00Z"))
+        self.assertEqual([r["title"] for r in self.run_scan(profile(ch))[2]], ["Page 4"])
+        PAGES.update({f"/awards/{i}/": (200, page(f"Page {i}", "<p>Deadline: March 25, 2027</p>" + FILLER)) for i in range(5)})
+        got = []
+        for hour in (11, 12, 13):
+            edit(5, f"2027-01-09T{hour}:00:00Z")
+            got += [r["title"] for r in self.run_scan(profile(ch))[2]]
+        self.assertEqual(sorted(got), [f"Page {i}" for i in range(5)])
+
+    def test_edited_page_is_read_before_unedited_ones_without_report_updates(self):
+        ch = self.site(True)
+        mods = {f"/awards/{i}/": "2027-01-08T10:00:00Z" for i in range(4)}
+        PAGES.update({p: (200, page("Page " + p, "<p>Deadline: March 5, 2027</p>" + FILLER)) for p in mods})
+        PAGES["/page-sitemap.xml"] = (200, sitemap(list(mods.items()), cdata=True))
+        self.assertEqual(len(self.run_scan(profile(ch))[2]), 4)
+        for p in ("/awards/2/", "/awards/3/"):
+            mods[p] = "2027-01-07T10:00:00Z"  # an older date than the others have, as after a restored copy
+            PAGES[p] = (200, page("Page " + p, "<p>Deadline: March 25, 2027</p>" + FILLER))
+        PAGES["/page-sitemap.xml"] = (200, sitemap(list(mods.items()), cdata=True))
+        ch["max_pages"] = 1
+        got = [self.run_scan(profile(ch)) for _ in range(3)]
+        self.assertEqual([[r["url"][-2] for r in items] for _, _, items in got], [["2"], ["3"], []])
+        self.assertEqual([s["partly_failed_channels"] for _, s, _ in got], [["s"], [], []])
+
     def test_edit_of_a_reported_page_before_the_window_is_shown(self):
         for flag, expected in ((True, 1), (False, 0)):
             ch = self.site(True, report_updates=flag, frequency="weekly")
@@ -1095,6 +1291,24 @@ class Windows(Base):
             (self.dir / "state.json").write_text(json.dumps({"seen": {}, "last_run": {"f": last_run}}))
         _, self.summary, items = self.run_scan(profile(channel("f", "/feed", handler="rss", **kw)))
         return sorted(r["title"][-10:] for r in items)
+
+    def test_first_scan_of_a_channel_reaches_back_further(self):
+        """Also for a channel that is enabled later, and until it has been read once."""
+        def site(name, code=200):
+            PAGES[f"/{name}.xml"] = (code, sitemap([(f"/{name}/old/", (TODAY - dt.timedelta(30)).isoformat())]))
+            PAGES[f"/{name}/old/"] = (200, page(f"Old call {name}", FILLER))
+            return channel(name, f"/{name}.xml", handler="sitemap", page_delay=0)
+        a, b = site("a"), site("b", 500)
+        self.assertEqual(len(self.run_scan(profile(a), days=None)[2]), 1)
+        with mock.patch.object(scan.time, "sleep"):
+            _, summary, items = self.run_scan(profile(a, b), days=None)
+        self.assertEqual((items, summary["failed_channels"]), ([], ["b"]))
+        site("b")
+        self.assertEqual([r["title"] for r in self.run_scan(profile(a, b), days=None)[2]], ["Old call b"])
+        self.assertEqual(self.state()["last_run"], {"a": TODAY.isoformat(), "b": TODAY.isoformat()})
+        c = site("c")
+        self.assertEqual(self.run_scan(profile(c), days=None, state=False)[2], [])  # nothing shows that it is new
+        self.assertEqual(self.run_scan(profile(c), days=8)[2], [])  # the user chose the period
 
     def test_window_reaches_back_to_the_last_run(self):
         self.assertEqual(self.titles(), ["2027-01-09"])

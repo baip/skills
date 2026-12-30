@@ -45,7 +45,7 @@ scan.py writes its files only when it ends. An ordinary weekly scan takes one to
    It then holds the exit status, `out/run.log` the summary, and `out/run.err` any error. If it is not there after 15 minutes, your agent may end background work together with the command. Make sure that the scan is no longer running, and go on with 3. In an unattended run nobody can approve `mkdir`, `rm`, `nohup`, and `sh`, so have the user allow them beforehand, or use 1 or 3.
 3. Make the scan shorter. `--detail-limit 40` reads the synopsis of only the 40 best Grants.gov matches, and the others are scored by title. If that is not enough, make copies of the profile that each hold some of the channels, run them one after another with the same `--state` and `--out-dir`, and write one digest from all of their files.
 
-For the first scan, add `--since-days 60` to the command, and to that of every part when you split the profile.
+For a first scan without `--state`, add `--since-days 60` to the command, and to that of every part when you split the profile. With `--state`, the scanner does this by itself.
 
 ## Telling a blocked network from a quiet week
 
@@ -174,7 +174,7 @@ A scheduled or non-interactive run (cron, `codex exec`, `opencode run`, a schedu
 
 - Treat a run as unattended when a schedule, cron, `codex exec` or `opencode run` started it, when the prompt says it is scheduled or weekly, or when there is no way to ask the user. Then never wait for an answer or an approval.
 - Run only Scan. Setup, Add or change a channel and Join email lists need the user's confirmation, so never run them unattended. Steps that say "ask the user" become a line in Coverage notes.
-- Run from the working folder with the usual paths: `--state ./state.json --out-dir ./out`. Start the agent in that folder and leave out the `mkdir` line of Scan step 1 when only `python3` is allowed without asking. scan.py creates `out/` itself.
+- Run from the working folder with the usual paths: `--state ./state.json --out-dir ./out`. Leave out `--state` if the folder is not kept between runs, because every scan would then be a first scan of 60 days. Start the agent in that folder and leave out the `mkdir` line of Scan step 1 when only `python3` is allowed without asking. scan.py creates `out/` itself.
 - Require an existing profile with `is_template = false`. Exit status 3 means the profile is unfinished. Exit status 1 with "No profile found" or "No profile at <path>" on standard error means there is none. In these cases write `out/funding-note-<date>.md` saying that setup is needed (or, for the second message, that the path may be mistyped), and stop. A note is not a digest: the next run must still see what this one could not deliver.
 - Write the digest to `out/funding-digest-<date>.md` and end by giving its path. A reply alone may never be read. scan.py's own `funding-scan-<date>.md` is its sorted list, not the digest.
 - If scan.py exits with status 2, write a `funding-note-<date>.md` that says the network was blocked, and nothing else. Any other failure, including status 1 without a "No profile" message, is a failed scan: the note reports the error, quoting scan.py's last lines of standard error, and never calls the week quiet. End by giving the note's path, as for a digest.

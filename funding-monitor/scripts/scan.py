@@ -1240,7 +1240,8 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     is 0 with newest_sitemaps, which reads only part of the sitemap. For a loc_pattern that lists
     fixed pages, set it to their number, so one page that moves is noticed.
     With a state file each address is reported once. report_updates = true reports it again when its
-    lastmod changes (see _is_news)."""
+    lastmod changes (see _is_news). Without it, an edited page is still read, because it may show a new
+    deadline, so one that cannot be fetched is retried and handed over like a new page."""
     url = ch["url"]
     if not _allowed(url, ch, prof, ctx):
         return []
@@ -1281,17 +1282,38 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     recent = [(u, m) for u, m in newest.items() if not m or (_parse_date(m) or _today()) >= cutoff]
     recent.sort(key=lambda x: x[1], reverse=True)
     tracked = bool(ch.get("report_updates"))
+    mods = ctx["state"].get("page_mods", {}) if ctx.get("stateful") else {}  # each page's lastmod when last read
 
     def handled(u: str, m: str) -> bool:
         return ctx.get("stateful", False) and not _is_news({"uid": f"web:{u}", "modified": m if tracked else ""}, ctx["state"])
-    if tracked and ctx.get("stateful"):
-        # A reported page edited before the window is news too, for example an edit from before
-        # report_updates was turned on.
+
+    def settled(u: str, m: str) -> bool:
+        """Whether the page was read before, also as part of another item, and not edited since."""
+        if not m:  # a page merged into another record has no "seen" entry, but its deadlines were kept
+            return handled(u, m) or ctx.get("stateful", False) and f"{ch['id']} web:{u}" in ctx["state"].get("deadlines", {})
+        if tracked:
+            return handled(u, m)
+        if last := mods.get(u):
+            return (_local_time(m) or m) == (_local_time(last) or last)
+        return handled(u, m) and not _edited_after(m, ctx["state"]["seen"][f"web:{u}"])
+    if ctx.get("stateful"):
+        # A reported page edited before the window is read too, for example an edit from before
+        # report_updates was turned on, or one that an older version failed to fetch.
         inside = {u for u, _ in recent}
         recent += [(u, m) for u, m in newest.items()
-                   if u not in inside and f"web:{u}" in ctx["state"]["seen"] and not handled(u, m)]
+                   if u not in inside and f"web:{u}" in ctx["state"]["seen"] and not settled(u, m)]
         recent.sort(key=lambda x: x[1], reverse=True)
-    recent.sort(key=lambda x: handled(*x))  # pages with news first, so max_pages does not cut them
+
+    def reported(u: str) -> bool:
+        return u in mods or ctx.get("stateful", False) and f"web:{u}" in ctx["state"]["seen"]
+
+    def turn(x: tuple[str, str]) -> tuple:
+        """The reading order, because max_pages cuts the rest: pages never read, then edited ones,
+        the one with the oldest edit when last read first, then the others."""
+        if settled(*x):
+            return (2, "")
+        return (1, mods.get(x[0], "")) if reported(x[0]) else (0, "")
+    recent.sort(key=turn)
     out = []
     for loc, mod in recent[: int(ch.get("max_pages", 25))]:
         title, desc, body, again = loc.rstrip("/").rsplit("/", 1)[-1], "", "", False
@@ -1310,7 +1332,7 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             body = _clean(re.sub(r"(?is)<(script|style|nav|header|footer)\b.*?</\1>", " ", page))
         except Exception as e:  # noqa: BLE001
             ctx["log"].append(f"{ch['id']}: page {loc} failed: {e}")
-            if not handled(loc, mod):
+            if not settled(loc, mod):
                 unread.append(loc)
                 # An address that is gone, blocked or a bare redirect gives the same answer next
                 # time. Any other error may pass, so the page is kept for up to two more runs.
@@ -1321,6 +1343,8 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                 ctx.setdefault("page_tries", {})[loc] = tries
                 _partly_failed(ctx, ch)
         ctx.setdefault("page_tries", {}).setdefault(loc, 0)  # read, or given up
+        if mod and not again:
+            ctx.setdefault("page_mods", {})[loc] = mod
         close = _page_deadline(body, ch)
         if ch.get("deadline_regex") and not close and _upcoming_deadlines(body):
             missed.append(loc)
@@ -1333,20 +1357,23 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
         out[-1]["due"], out[-1]["dates"] = _due_dates(close if ch.get("deadline_regex") else body)
         if mod and tracked:
             out[-1]["modified"] = mod
+        if body and ctx.get("state", {}).get("page_tries", {}).get(loc):
+            out[-1]["retried"] = True  # its dates were not known when it failed (see _new_dates)
         if again:
             out[-1]["unread"] = True  # not recorded as seen, so the next run reports it properly
         time.sleep(float(ch.get("page_delay", 0.5)))
     ctx["log"].append(f"{ch['id']}: {len(newest)} matching sitemap URLs, {len(recent)} modified in window, {len(out)} fetched")
     if missed:
         _hand_off(ctx, ch, f"deadline_regex found no date, but upcoming dates are shown on {', '.join(missed[:5])}")
-    skipped = [u for u, m in recent[len(out):] if not handled(u, m)]
+    skipped = [u for u, m in recent[len(out):] if not settled(u, m)]
     if skipped and ctx.get("stateful"):
         ctx["log"].append(f"{ch['id']}: {len(skipped)} new or edited pages wait for the next run (max_pages)")
         _partly_failed(ctx, ch)
-    elif skipped:
-        _hand_off(ctx, ch, f"{len(skipped)} new or edited pages were left out by max_pages: {', '.join(skipped[:5])}")
+        skipped = [u for u in skipped if reported(u)]  # an edit can bring a deadline that passes before its turn
+    if skipped:
+        _hand_off(ctx, ch, f"{len(skipped)} {'edited' if ctx.get('stateful') else 'new or edited'} pages were left out by max_pages: {', '.join(skipped)}")
     if unread:
-        _hand_off(ctx, ch, f"{len(unread)} new or edited pages could not be fetched: {', '.join(unread[:5])}")
+        _hand_off(ctx, ch, f"{len(unread)} new or edited pages could not be fetched: {', '.join(unread)}")
     need = int(ch.get("min_matches", 0 if ch.get("newest_sitemaps") else 1))
     matched = list(newest)
     why = ""
@@ -2086,6 +2113,9 @@ def load_state(p: Path | None) -> dict:
 EVERY = {"daily": 1, "weekly": 6, "biweekly": 13, "monthly": 27}
 
 
+FIRST_DAYS = 60  # how far back the first scan of a channel reaches, because older calls can still be open
+
+
 def due(ch: dict, state: dict) -> bool:
     every = EVERY.get(ch.get("frequency"), 0)
     last = state.get("last_run", {}).get(ch["id"])
@@ -2131,7 +2161,7 @@ def _change(r: dict) -> str:
 
 def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -> str:
     lines = [f"# Funding scan, {_today().isoformat()}", "",
-             f"Profile: {ctx['profile']}. Window: last {args.since_days} days. "
+             f"Profile: {ctx['profile']}. Window: last {args.since_days} days{' (longer for some channels, see the run log)' if ctx.get('wider') else ''}. "
              f"State: {args.state or 'none (window-based, may repeat items)'}.", ""]
     if ctx.get("network_down"):
         lines += [f"**{NETWORK_HINT}**", ""]
@@ -2280,7 +2310,8 @@ def dedupe(items: list[dict]) -> list[dict]:
                     and not (k.startswith("title:") and (_different(index[k], r) or _same_label(index[k], r)))), None)
         if hit:
             hit.setdefault("also_in", []).append(r["channel"])
-            hit.setdefault("merged", []).append({k: r.get(k) or "" for k in ("uid", "channel", "title", "url", "close", "text", "due")})
+            hit.setdefault("merged", []).append({k: r.get(k) or "" for k in ("uid", "channel", "title", "url", "close", "text", "due")}
+                                                | ({"retried": True} if r.get("retried") else {}))
             if r.get("modified"):
                 hit.setdefault("merged_pages", []).append({k: r[k] for k in ("uid", "modified", "url", "unread") if k in r})
             for f in ("close", "text", "posted", "number"):
@@ -2347,12 +2378,12 @@ def _new_dates(r: dict, state: dict) -> list[str]:
     """Upcoming deadlines that an item did not show when it was last read. state["deadlines"] holds the
     upcoming dates last read, for each channel and address, also of records that were merged into others.
     A record merged into r counts when it was read before too, or is another document of r's channel:
-    another source that begins to list the call is not a change. An item that was shown before these
+    another source that begins to list the call is not a change, unless its page failed before. An item that was shown before these
     dates were kept has none, and sets them now."""
     known = state.get("deadlines", {})
     group = [r] + r.get("merged", [])
     before = {d for p in group for d in known.get(_place(p), [])}
-    return sorted({d for p in group if _place(p) in known or _place(r) in known and p["channel"] == r["channel"]
+    return sorted({d for p in group if _place(p) in known or _place(r) in known and (p["channel"] == r["channel"] or p.get("retried"))
                    for d in p.get("due") or []} - before)
 
 
@@ -2415,6 +2446,9 @@ def _prune_pages_dirs(out_dir: Path, stamp: str) -> None:
 
 
 def cmd_scan(prof: dict, args) -> int:
+    days_given = args.since_days is not None
+    if not days_given:
+        args.since_days = int(prof.get("schedule", {}).get("window_days", 8))
     ctx = {"since_days": args.since_days, "log": [], "profile": str(args.profile_path)}
     # Resolved before the scan: on a network drive the working folder can no longer be looked up minutes later.
     out_dir, target = args.out_dir.resolve(), args.state.resolve() if args.state else None
@@ -2424,6 +2458,7 @@ def cmd_scan(prof: dict, args) -> int:
     ctx["seen"] = {*state["seen"], *(k.split(" ", 1)[1] for k in state.get("deadlines", {}))} if args.state else set()
     items, manual = [], []
     failed, blocked, refused, thin = [], [], [], []
+    first: dict[str, int] = {}  # the window of each channel that this state file has no scan of
     ran_ok, challenge_runs, streaks = [], {}, {}  # applied to state once the run knows the network was up
     today = _today().isoformat()
     stamp = _run_stamp(out_dir)
@@ -2447,12 +2482,16 @@ def cmd_scan(prof: dict, args) -> int:
         # (which makes the next scheduled scan skip the channel as not due) leaves no gap.
         ctx["since_days"] = args.since_days
         last = state.get("last_run", {}).get(ch["id"]) if args.state else None
+        if args.state and not last and not days_given:
+            ctx["since_days"] = first[ch["id"]] = max(args.since_days, FIRST_DAYS)
+            ctx["log"].append(f"{ch['id']}: first scan of this channel, so the window is {ctx['since_days']} days")
         if last:
             gap = (_today() - dt.date.fromisoformat(last)).days + 1
             if gap > args.since_days:
                 ctx["since_days"] = max(args.since_days, min(gap, 90))
                 ctx["log"].append(f"{ch['id']}: window widened to {gap} days, back to {last}" if gap <= 90 else
                                   f"{ch['id']}: last fully read on {last}, but the window is {ctx['since_days']} days, so anything older was not read")
+        ctx["wider"] = ctx.get("wider") or ctx["since_days"] > args.since_days
         got = _run_handler(h, ch, prof, ctx)
         ctx["since_days"] = args.since_days
         items += got
@@ -2583,13 +2622,15 @@ def cmd_scan(prof: dict, args) -> int:
         for cid in partial + failed:
             # Without a last run, the next run would look back from its own date and miss these days.
             # Nor would it reach as far back as this one did, for example with --since-days 60.
-            days = max(args.since_days, EVERY.get(by_id[cid].get("frequency"), 0))  # so that it stays due
+            days = max(first.get(cid, args.since_days), EVERY.get(by_id[cid].get("frequency"), 0))  # so that it stays due
             start = (_today() - dt.timedelta(days=days)).isoformat()
             state["last_run"][cid] = min(start, state["last_run"].get(cid, start))
         # Pages of channels that this run did not read, as with a split profile, keep their count.
         tries = {**state.pop("page_tries", {}), **ctx.get("page_tries", {})}
         if any(tries.values()):
             state["page_tries"] = {u: n for u, n in tries.items() if n}
+        if ctx.get("page_mods"):  # the lastmod of each sitemap page when it was last read, or given up
+            state.setdefault("page_mods", {}).update(ctx["page_mods"])
         for cid in set(ran_ok) - set(partial):
             state.setdefault("last_run", {})[cid] = today
             state.get("failures", {}).pop(cid, None)
@@ -2706,7 +2747,9 @@ def main() -> int:
     pc.add_argument("--blocked", action="store_true",
                     help="only re-test the browser check-ins (sites that blocked scripts) to see if they opened")
     ps = sub.add_parser("scan")
-    ps.add_argument("--since-days", type=int, default=None)
+    ps.add_argument("--since-days", type=int, default=None,
+                    help="days to look back (default: window_days of the profile, and with --state at least "
+                         f"{FIRST_DAYS} for a channel that was not scanned before)")
     ps.add_argument("--state", type=Path, default=None)
     ps.add_argument("--details", action="store_true")
     ps.add_argument("--detail-limit", type=int, default=300)
@@ -2728,8 +2771,6 @@ def main() -> int:
         print(f"{args.profile_path} still has is_template = true, so setup has not been finished. "
               "Finish setup (references/setup.md) before scanning.", file=sys.stderr)
         return 3
-    if args.since_days is None:
-        args.since_days = int(prof.get("schedule", {}).get("window_days", 8))
     return cmd_scan(prof, args)
 
 
