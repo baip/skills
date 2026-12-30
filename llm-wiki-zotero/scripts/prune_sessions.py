@@ -33,11 +33,13 @@ codex program as continue_ingestion.py does, which must be in the same folder as
 
 Claude Code has no command to delete one session (`claude purge` deletes a whole project). The script deletes the
 session's files under ~/.claude (or $CLAUDE_CONFIG_DIR): projects/<project>/<session>.jsonl, the projects/<project>/
-<session>/ folder (subagents, tool results), and file-history/, session-env/ and tasks/ entries named after it.
+<session>/ folder (subagents, tool results), and file-history/, session-env/ and tasks/ entries named after it. Those
+entries stay if another project folder has a transcript with the same ID, which may still need them.
 
 Identical copies live in the llm-wiki-zotero, llm-wiki-main and llm-wiki-zotero-chatgpt skills: change all three.
 """
 import argparse
+import collections
 import glob
 import json
 import os
@@ -217,10 +219,18 @@ def codex_sessions(in_wiki, interactive=False, headless=False):
 
 
 def codex_delete(s):
-    codex = codex_bin()
+    try:
+        codex = codex_bin()
+    except (SystemExit, OSError) as e:       # not found: a failure of this session, and the others go on
+        print(e, file=sys.stderr)
+        return len(s.delete_ids)
     failed = 0
     for i in s.delete_ids:
-        r = subprocess.run([codex, "delete", "--force", i], capture_output=True, encoding="utf-8", errors="replace")
+        try:
+            r = subprocess.run([codex, "delete", "--force", i], capture_output=True, encoding="utf-8", errors="replace")
+        except OSError as e:
+            print(f"cannot run {codex} (set CODEX_BIN): {e}", file=sys.stderr)
+            return len(s.delete_ids)
         if r.returncode:
             failed += 1
             print(f"failed {i}: {(r.stderr or r.stdout).strip()[:200]}", file=sys.stderr)
@@ -341,7 +351,9 @@ def claude_sessions(in_wiki, interactive=False, headless=False):
     home = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
     running = open_claude_sessions(home)
     out, skipped = [], 0
-    for t in glob.glob(str(home / "projects" / "*" / "*.jsonl")):
+    transcripts = glob.glob(str(home / "projects" / "*" / "*.jsonl"))
+    copies = collections.Counter(Path(t).stem for t in transcripts)
+    for t in transcripts:
         entry, cwd, prompt = claude_first_prompt(t)
         if not in_wiki(cwd):
             continue
@@ -355,7 +367,9 @@ def claude_sessions(in_wiki, interactive=False, headless=False):
         if sid in running:
             skipped += 1
             continue
-        paths = [t, folder] + [str(home / d / sid) for d in ("file-history", "session-env", "tasks")]
+        paths = [t, folder]
+        if copies[sid] == 1:
+            paths += [str(home / d / sid) for d in ("file-history", "session-env", "tasks")]
         paths = [p for p in paths if Path(p).exists()]
         threads = 1 + len(glob.glob(os.path.join(folder, "subagents", "*.jsonl")))
         out.append(Session("claude", kind, sid, cwd, newest_mtime([t, folder]), threads, paths, transcript=t))
@@ -363,8 +377,13 @@ def claude_sessions(in_wiki, interactive=False, headless=False):
 
 
 def claude_delete(s):
+    """Delete the transcript last, and only if the rest is gone: without it a rerun could not find what is left."""
     failed = 0
-    for p in s.paths:
+    for p in s.paths[1:] + s.paths[:1]:
+        if failed and p == s.paths[0]:
+            print(f"kept {p}: close what uses the files above, or clear their read-only flag, and run the same "
+                  "command again", file=sys.stderr)
+            break
         try:
             shutil.rmtree(p) if Path(p).is_dir() else os.remove(p)
         except OSError as e:
@@ -437,12 +456,14 @@ def main(argv=None):
         print("Dry run. Add --delete to delete them.")
         return 0
 
-    failed = 0
+    failed = done = 0
     for n, s in enumerate(selected, 1):
-        failed += codex_delete(s) if s.agent == "codex" else claude_delete(s)
+        f = codex_delete(s) if s.agent == "codex" else claude_delete(s)
+        failed += f
+        done += not f
         if n % 20 == 0:
-            print(f"  {n}/{len(selected)} sessions done", flush=True)
-    print(f"Deleted {len(selected)} sessions, {failed} items failed.")
+            print(f"  {n}/{len(selected)} sessions processed", flush=True)
+    print(f"Deleted {done} of {len(selected)} sessions, {failed} items failed.")
     return 1 if failed else 0
 
 

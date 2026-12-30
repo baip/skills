@@ -168,6 +168,31 @@ class Prune(unittest.TestCase):
         for sid in ("c-open", "c-ask", "c-new"):
             self.assertTrue((proj / f"{sid}.jsonl").exists())
 
+    def test_entries_shared_with_another_transcript_stay(self):
+        projects, history = self.claude / "projects", self.claude / "file-history"
+        copy = projects / "-other" / "c-loop.jsonl"
+        copy.parent.mkdir()
+        copy.write_text((projects / "-wiki" / "c-loop.jsonl").read_text().replace(json.dumps(str(self.wiki)),
+                                                                                 json.dumps(str(self.other))))
+        self.assertEqual(self.run_prune("--agent", "claude", "--delete")[0], 0)
+        self.assertFalse((projects / "-wiki" / "c-loop.jsonl").exists())
+        self.assertTrue(copy.exists() and (history / "c-loop").exists())
+        self.assertFalse((history / "c-start").exists())                      # no other transcript has this ID
+
+    def test_a_failed_delete_keeps_the_transcript(self):
+        real = ps.shutil.rmtree
+        ps.shutil.rmtree = lambda p: (_ for _ in ()).throw(PermissionError(13, "in use", p))
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                code, out = self.run_prune("--agent", "claude", "--delete")
+        finally:
+            ps.shutil.rmtree = real
+        self.assertEqual(code, 1)
+        self.assertIn("Deleted 0 of 2 sessions", out)
+        self.assertTrue((self.claude / "projects" / "-wiki" / "c-loop.jsonl").exists())
+        self.assertEqual(self.run_prune("--agent", "claude", "--delete")[0], 0)
+        self.assertFalse((self.claude / "projects" / "-wiki" / "c-loop").exists())
+
     @unittest.skipUnless(os.name == "nt", "os.kill(pid, 0) is safe elsewhere")
     def test_windows_sends_no_signal(self):
         real = ps.os.kill
@@ -177,6 +202,14 @@ class Prune(unittest.TestCase):
             self.assertFalse(ps.process_alive(99999999))
         finally:
             ps.os.kill = real
+
+    def test_missing_codex_is_a_failure_not_a_crash(self):
+        os.environ["CODEX_BIN"] = str(self.claude / "no-such-codex")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code, out = self.run_prune("--delete")
+        self.assertEqual(code, 1)
+        self.assertIn("CODEX_BIN is set to", err.getvalue())         # names the cause
+        self.assertIn("Deleted 2 of 5 sessions", out)                 # the Claude Code ones
 
     def test_codex_is_found_as_the_loop_finds_it(self):
         exe = "codex.exe" if os.name == "nt" else "codex"
