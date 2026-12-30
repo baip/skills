@@ -2653,7 +2653,7 @@ def cmd_scan(prof: dict, args) -> int:
                 tmp.write_text(text, encoding="utf-8")
                 os.replace(tmp, target)
             except OSError as e:  # a file that can be written but not replaced, such as a single mounted file
-                whole = tmp.exists() and tmp.stat().st_size == len(text.encode("utf-8"))
+                whole = tmp.exists() and tmp.stat().st_size == len(text.replace("\n", os.linesep).encode("utf-8"))
                 if not whole and not isinstance(e, PermissionError) and e.errno != errno.EROFS:
                     raise  # writing itself fails, as on a full disk, and would also cut the good file short
                 target.write_text(text, encoding="utf-8")
