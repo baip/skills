@@ -136,7 +136,7 @@ backup of them.
 
 - `scripts/init_wiki.py`: create a wiki, or upgrade its tools.
 - `scripts/continue_ingestion.py`: run batch phases unattended.
-- `scripts/prune_sessions.py`: delete old agent sessions of a wiki.
+- `scripts/prune_sessions.py`: delete old agent sessions of a wiki, or one named session.
 - `assets/wiki-template/`: the schema, bookkeeping files and tools that a new wiki starts from. `{{…}}` placeholders are
   filled by the script.
 - `references/design-notes.md`: why the schema looks the way it does: reading rules, provenance, review propagation,

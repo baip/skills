@@ -168,6 +168,35 @@ class Prune(unittest.TestCase):
         for sid in ("c-open", "c-ask", "c-new"):
             self.assertTrue((proj / f"{sid}.jsonl").exists())
 
+    def test_session(self):
+        """--session selects the named session and nothing else, and refuses what it cannot select safely."""
+        code, out = self.run_prune("--session", "c-vscode", "--delete")
+        self.assertEqual(code, 0)
+        self.assertIn("Total: 1 named sessions", out)
+        proj = self.claude / "projects" / "-wiki"
+        self.assertEqual(sorted(p.stem for p in proj.glob("*.jsonl")),
+                         ["c-ask", "c-away", "c-loop", "c-new", "c-open", "c-sdk", "c-start", "c-tui"])
+        self.assertFalse(self.log.exists())
+        before = sorted(proj.glob("*.jsonl"))
+        for sid, why in (("c-open", "may be open"), ("c-away", "another folder"), ("away", "another folder"),
+                         ("reader", "no session"), ("c-loo", "full ID"), ("c-new", "within the last 24 h"),
+                         ("fresh", "within the last 24 h")):              # open, elsewhere, a subagent, a prefix, recent
+            with self.subTest(sid), self.assertRaisesRegex(SystemExit, why):
+                self.run_prune("--session", "c-loop", "--session", sid, "--delete")       # c-loop alone could go
+        self.assertEqual(sorted(proj.glob("*.jsonl")), before)
+        self.assertFalse(self.log.exists())
+        code, out = self.run_prune("--session", "c-new", "--hours", "0")
+        self.assertIn("Total: 1 named sessions idle over 0 h", out)
+        self.assertIn("other sessions and 1 open", out)
+        self.run_prune("--session", "tui", "--delete")
+        self.assertEqual(self.log.read_text().split(), ["tui"])
+        copy = self.claude / "projects" / "-wiki-sub" / "c-loop.jsonl"        # one ID, two transcripts
+        copy.parent.mkdir()
+        shutil.copy2(proj / "c-loop.jsonl", copy)
+        with self.assertRaisesRegex(SystemExit, "several transcripts"):
+            self.run_prune("--session", "c-loop", "--delete")
+        self.assertTrue(copy.exists() and (proj / "c-loop.jsonl").exists())
+
     def test_entries_shared_with_another_transcript_stay(self):
         projects, history = self.claude / "projects", self.claude / "file-history"
         copy = projects / "-other" / "c-loop.jsonl"
@@ -231,6 +260,11 @@ class Prune(unittest.TestCase):
             for k, v in old.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         self.assertEqual(ran, [[str(program), "delete", "--force", "x"]])
+
+    def test_loop_prompt_in_any_case(self):
+        for prompt, loop in (('ingest the "ChE 401" Zotero collection', True), ("Continue ingestion", True),
+                             ("CONTINUE INGESTION", True), ("ingestion notes", False), ("Please ingest X", False)):
+            self.assertEqual(ps.is_loop_prompt(prompt), loop, prompt)
 
     @unittest.skipUnless(os.name == "nt", "a path form of Windows")
     def test_codex_folder_with_windows_prefix(self):

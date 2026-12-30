@@ -5,15 +5,22 @@
   python3 prune_sessions.py WIKI --agent claude --hours 48  # one agent only, a different age
   python3 prune_sessions.py WIKI --interactive               # also interactive and app sessions in the wiki
   python3 prune_sessions.py WIKI --headless                  # also headless sessions with any other prompt
+  python3 prune_sessions.py FOLDER --session ID              # only this session, of any kind (repeatable)
   python3 prune_sessions.py WIKI -v                         # list each session (-vv: with its name and first and last prompt)
   python3 prune_sessions.py WIKI --delete                   # delete them
 
 A loop session is selected only if all of these hold:
   - it ran headless, as the loop runs it (`codex exec`, `claude -p`),
   - its folder is one of the WIKI folders or inside one,
-  - its first prompt starts with "Continue ingestion" or "Ingest " (the loop's prompt or its --start request),
+  - its first prompt starts with "Continue ingestion" or "Ingest " (the loop's prompt or its --start request), in upper
+    or lower case,
   - neither it nor any of its subagents has written anything within --hours. Keep --hours above the loop's
     --max-wait-hours (default 6): a loop waiting for a usage limit to reset resumes the same session.
+
+--session selects only the session with that full ID (-v lists IDs). It may be of any kind, but the folder and age
+rules still hold, and an open Claude Code session is still refused. If one of the named sessions cannot be selected, the
+script stops and deletes nothing. Use it for ingestion done by hand, in a session that started in a parent folder of the
+wiki: pass that folder.
 
 A session keeps the folder it started in: after a wiki moves, pass its old path too (it need not exist).
 
@@ -53,12 +60,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))      # python -I leaves it out
 from continue_ingestion import codex_bin
 
-PROMPTS = ("Continue ingestion", "Ingest ")
+PROMPTS = ("continue ingestion", "ingest ")
 CODEX_HEADLESS = ("exec", "mcp")
 
 
 def is_loop_prompt(msg):
-    return (msg or "").strip().startswith(PROMPTS)
+    return (msg or "").strip().lower().startswith(PROMPTS)
 
 
 def real_folder(path):
@@ -394,6 +401,20 @@ def claude_delete(s):
 
 # ---------- main ----------
 
+def named(found, ids, cutoff, hours):
+    """The sessions that --session names, or exit: each must be in `found` and idle for long enough."""
+    by_id = {s.sid: s for s in found}
+    for i in ids:
+        if i not in by_id:
+            sys.exit(f"--session {i}: no session with this full ID can be selected in these folders. It may be open, or have "
+                     "started in another folder (list the IDs with --interactive --headless -v). Nothing was deleted.")
+        if sum(s.sid == i for s in found) > 1:
+            sys.exit(f"--session {i}: fits several transcripts. Nothing was deleted.")
+        if by_id[i].last >= cutoff:
+            sys.exit(f"--session {i}: written to within the last {hours:g} h (--hours). Nothing was deleted.")
+    return [by_id[i] for i in dict.fromkeys(ids)]
+
+
 def main(argv=None):
     if os.name == "nt" and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -405,6 +426,8 @@ def main(argv=None):
                     help="also select interactive and app sessions in the wikis, whatever their first prompt")
     ap.add_argument("--headless", action="store_true",
                     help="also select headless sessions in the wikis whose first prompt is not the loop's")
+    ap.add_argument("--session", action="append", metavar="ID",
+                    help="select only the session with this full ID, of any kind (repeatable)")
     ap.add_argument("--delete", action="store_true", help="delete; without it, only list what would be deleted")
     ap.add_argument("-v", "--verbose", action="count", default=0,
                     help="list every session, not only the totals; -vv also shows its name and first and last prompt")
@@ -418,6 +441,8 @@ def main(argv=None):
         cwd = os.path.normcase(real_folder(cwd))
         return any(cwd == r or cwd.startswith(r + os.sep) for r in map(os.path.normcase, roots))
 
+    if a.session:
+        a.interactive = a.headless = True
     found, open_ = [], 0
     if a.agent in ("codex", "all"):
         found += codex_sessions(in_wiki, a.interactive, a.headless)
@@ -425,7 +450,8 @@ def main(argv=None):
         sessions, open_ = claude_sessions(in_wiki, a.interactive, a.headless)
         found += sessions
     cutoff = time.time() - a.hours * 3600
-    selected = sorted((s for s in found if s.last < cutoff), key=lambda s: s.last)
+    selected = sorted(named(found, a.session, cutoff, a.hours) if a.session else
+                      (s for s in found if s.last < cutoff), key=lambda s: s.last)
 
     groups = {}
     for s in selected:
@@ -435,12 +461,13 @@ def main(argv=None):
         g[2] += size_of(s.paths)
     for (agent, kind, w), (n, m, b) in sorted(groups.items()):
         print(f"{agent:6s} {kind:11s} {n:5d} sessions {m:6d} threads {b / 1e9:6.2f} GB  {w}")
-    kinds = ["loop"] + ["headless"] * a.headless + ["interactive"] * a.interactive
-    kinds += ["orphan"] * any(s.kind == "orphan" for s in selected)
+    kinds = ["named"] if a.session else ["loop"] + ["headless"] * a.headless + ["interactive"] * a.interactive
+    kinds += ["orphan"] * (not a.session and any(s.kind == "orphan" for s in selected))
     what = kinds[0] if len(kinds) == 1 else " and ".join(kinds) if len(kinds) == 2 else \
         ", ".join(kinds[:-1]) + ", and " + kinds[-1]
     print(f"Total: {len(selected)} {what} sessions idle over {a.hours:g} h, "
-          f"{sum(g[2] for g in groups.values()) / 1e9:.2f} GB. Kept {len(found) - len(selected)} recent sessions"
+          f"{sum(g[2] for g in groups.values()) / 1e9:.2f} GB. Kept {len(found) - len(selected)} "
+          + ("other" if a.session else "recent") + " sessions"
           + (f" and {open_} open Claude Code sessions." if open_ else "."))
     if a.verbose:
         for s in selected:

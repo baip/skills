@@ -138,6 +138,8 @@ items. A (page, cause) in the ledger is never queued again.
   lists those idle for over 24 hours (`--hours N` to change, `--agent codex|claude` for one agent), and `--delete`
   deletes them. `--interactive` adds the interactive and app sessions in the wiki, and `--headless` the other
   headless sessions, whatever their prompt. `-v` lists each session, and `-vv` adds its name and its first and last prompt.
+  `--session ID` selects only the session with that full ID, of any kind, if it is closed and idle for `--hours`. For
+  ingestion done by hand in a session that started in a parent folder of the wiki, pass that folder with it.
   A Claude Code session still open is never selected, but an open Codex window idle that long is, so close it first.
   Codex subagent and auto-review threads whose session is already gone are selected too, as orphans.
   To begin a new batch the same way, add `--start "Ingest the documents in <folder>"`: only the first session gets that
