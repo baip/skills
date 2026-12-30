@@ -41,6 +41,11 @@ once. Wikis that are worktrees of one repository can each run a loop. The lock d
 work in a wiki while its loop runs. If the loop itself was killed, its agent may still be working: check that it has
 ended before --continue.
 
+The loop ends only the agent, and only if the agent still runs after Ctrl-C or an error of the loop: on Windows with the
+programs the agent started, on macOS and Linux without them. It never ends a program that outlives an agent which ended by
+itself, since the agent may have meant it to go on. If such a program keeps the agent's output open, the loop waits 5 s
+for more output and then goes on. After Ctrl-C, check that nothing the agent started still works in the wiki.
+
 Run the loop in a terminal that stays open, not from an agent session, which can end it, and keep the computer awake.
 
 It looks for claude and codex in the same order on macOS, Linux and Windows: $CLAUDE_BIN or $CODEX_BIN, the PATH, the
@@ -50,15 +55,18 @@ seen. The folders are
   - codex on macOS and Linux: ~/.local/bin, then on macOS the ChatGPT app
   - codex on Windows: Programs\OpenAI\Codex\bin, then OpenAI\Codex\bin\<hash>, both in %LOCALAPPDATA%
 On Windows a .cmd wrapper on the PATH, such as npm's, is used only if no .exe is found anywhere, because cmd.exe can
-garble a prompt. To choose a program yourself, set the variable. loop.log names the program of each run.
+garble a prompt. Before each run, the loop stops if the program it is about to start is such a wrapper (also one named in
+CONTINUE_INGESTION_CMD) and would garble the prompt, the session id or a path. To choose a program yourself, set the
+variable. loop.log names the program of each run.
 
 Windows: start a loop with --agent codex from a terminal on the desktop. Codex's sandbox failed to start any program in
 an SSH session (exit code 0xC0000142 or similar), while Claude Code ran there. Windows PowerShell 5.1 does not expand ~
 in the script's path and drops plain quotes inside an argument, so write as follows (without the backslashes in
-PowerShell 7.3 or later)
-  python "$HOME/.claude/skills/llm-wiki-zotero/scripts/continue_ingestion.py" WIKI --agent claude --start 'Ingest \"A B\"'
+PowerShell 7.3 or later), with the name of the installed skill for SKILL
+  python "$HOME/.claude/skills/SKILL/scripts/continue_ingestion.py" WIKI --agent claude --start 'Ingest \"A B\"'
 Selecting text in a classic console window pauses its output and can stall the loop until a key is pressed. --after-phase
-commands run in cmd.exe.
+commands run in cmd.exe. Windows has no time zone data for Python: without `python -m pip install tzdata`,
+a usage limit's reset time is taken as this computer's time, whatever zone it names. Agents name the computer's own.
 
 The loop raises its open-file limit (a macOS terminal starts at 256) before starting the agent, which inherits it.
 
@@ -80,7 +88,7 @@ tools/search.py, which reads the pages themselves, and `qmd cleanup` ends with a
 (871 MB in the zotero wiki in December 2026, where per-phase refreshes wrote 34 GB in 33 minutes while 40 readers ran).
 --refresh-search-index sets LLM_WIKI_REFRESH_SEARCH=1, which the orchestrator brief reads as an instruction to refresh
 the index in each phase's checks. In --after-phase, join commands with &&, not &: a single & runs the first command in
-the background, into the next phase.
+the background, into the next phase, and in cmd.exe on Windows it runs the second one even if the first failed.
 
 Each run line in loop.log names the account the session runs under: for Claude Code, the credential folder in
 CLAUDE_SECURESTORAGE_CONFIG_DIR or CLAUDE_CONFIG_DIR ("default login" without either, "API key" with
@@ -89,10 +97,13 @@ $CODEX_HOME/auth.json (default ~/.codex), or "API key". --continue logs when the
 session last ran under.
 
 Raw output of every run goes to ~/.cache/llm-wiki/continue-ingestion/<wiki folder>/, with a summary in loop.log, which
-names each run's session as soon as it starts. After Ctrl-C the loop logs the session to pass to --resume.
-Identical copies live in the llm-wiki-zotero, llm-wiki-main and llm-wiki-zotero-chatgpt skills: change all three.
+names each run's session as soon as it starts. After Ctrl-C the loop logs the session to pass to --resume. Wikis whose
+folders have the same name share that log folder, and --continue could find the other one's session: give each its own
+--log-dir.
+Identical copies live in the llm-wiki-zotero, llm-wiki-main and llm-wiki-zotero-chatgpt skills (the last is outside this
+repository): change all three.
 """
-import argparse, base64, datetime as dt, json, os, platform, queue, re, shlex, shutil, signal, subprocess, sys, threading, time, uuid
+import argparse, base64, codecs, datetime as dt, io, json, os, platform, queue, re, shlex, shutil, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
 
 try:  # the loop's lock: fcntl on macOS and Linux, msvcrt on Windows
@@ -112,6 +123,7 @@ RUN_LINE = re.compile(r"^(\S+) run \d+: .*\((codex|claude|custom)[,)]")
 ACCOUNT_IN_RUN = re.compile(r"\((?:codex|claude|custom), account (.+?), open-file limit")
 SESSION_LINE = re.compile(r"^(\S+) session (\S+)$")
 COMMIT_LINE = re.compile(r"^\S+ phase committed: ")
+GRACE = 5          # seconds to wait for more output after the agent has ended, if a program it started keeps the pipe open
 
 
 def git(wiki, *args):
@@ -138,7 +150,7 @@ def notify(msg):
 
 # ---- reset times ----------------------------------------------------------------------------------------------
 
-def parse_reset_text(text, now):
+def parse_reset_text(text, now, log=print):
     """Epoch seconds of the reset named in a limit message, or None. `now` is an aware datetime."""
     m = re.search(r"\|(\d{10})\b", text)
     if m:
@@ -163,20 +175,22 @@ def parse_reset_text(text, now):
         try:
             from zoneinfo import ZoneInfo
             local = now.astimezone(ZoneInfo(m.group(4)))
-        except Exception:
-            pass
+        except Exception as e:                   # an unknown zone, or Windows without the tzdata package
+            log(f"no data for the time zone in {m.group(0)!r} ({e}): taken as this computer's time, which agents name"
+                + (". `python -m pip install tzdata` adds the data" if os.name == "nt" else ""))
     t = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if t <= local:
         t += dt.timedelta(days=1)
     return int(t.timestamp())
 
 
-def codex_limit(since, sessions=Path.home() / ".codex/sessions", threshold=99.0):
+def codex_limit(since, sessions=None, threshold=99.0):
     """(exhausted, reset epoch) from the Codex rate-limit readings written since `since` (epoch).
 
     Subagents log readings in the same second with different percentages, so each window's peak over the last 10
-    minutes of readings counts, not the single newest line.
+    minutes of readings counts, not the single newest line. `sessions` defaults to the folder in the Codex home.
     """
+    sessions = sessions or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
     readings = []
     for day in sorted(sessions.glob("*/*/*")):
         try:
@@ -214,14 +228,26 @@ def codex_limit(since, sessions=Path.home() / ".codex/sessions", threshold=99.0)
 
 def resolve(name):
     """The absolute path of a program given by name or path, or None: the agent starts in the wiki, not in this folder."""
-    found = name and shutil.which(name)
+    if os.name == "nt" and name and not os.path.dirname(name):
+        found = on_windows_path(name)
+    else:
+        found = name and shutil.which(name)
     return os.path.abspath(found) if found else None
+
+
+def on_windows_path(name):
+    """shutil.which for a bare name, but without the current folder, where it looks first on Windows: that may be a wiki."""
+    endings = [e for e in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    if name.lower().endswith(tuple(e.lower() for e in endings)):
+        endings = [""]
+    files = (os.path.join(folder.strip('"'), name + e) for folder in os.environ.get("PATH", "").split(";") if folder for e in endings)
+    return next(filter(os.path.isfile, files), None)
 
 
 def find_program(name, places, bundled):
     """An agent's program, looked for in the same order for every agent and system: $NAME_BIN, the PATH, the folders its
     installer and desktop app use, and its VS Code extension. A NAME_BIN that is wrong is not replaced by another copy. On
-    Windows a .cmd wrapper on the PATH comes last: see check_program."""
+    Windows a .cmd wrapper on the PATH comes last: see check_wrapper."""
     variable = name.upper() + "_BIN"
     if os.environ.get(variable):
         found = resolve(os.environ[variable])
@@ -273,39 +299,47 @@ def claude_bin():
                         extension_copies(f"anthropic.claude-code-*/resources/native-binary/{exe}"))
 
 
-def check_program(agent, texts):
-    """Stop before the loop starts if the agent's program is missing, or is a .cmd or .bat file that would garble one of the
-    texts it gets: cmd.exe reads the command line again, and can cut a text off or run a part of it. Python quotes only a
-    text with a space or tab, and quotes protect the characters & | < > ^."""
-    if agent == "custom":
-        custom_command()
-        return
-    program = codex_bin() if agent == "codex" else claude_bin()
-    if program.lower().endswith((".cmd", ".bat")) and any(re.search(r'["%\r\n]|^[^ \t]*[&|<>^][^ \t]*$', t) for t in texts):
-        sys.exit(f"{program} runs in cmd.exe, which would garble this prompt or wiki path: avoid quotes, percent signs, line breaks and &, "
-                 f"or set {agent.upper()}_BIN to the .exe program")
-
-
 def command(agent, wiki, session, prompt, max_subagents=None):
+    """The command of one run. Exits if its program is missing, or is a wrapper that would garble what it gets."""
     if agent == "codex":
         cap = ["-c", f"agents.max_concurrent_threads_per_session={max_subagents}"] if max_subagents else []
         if session:
-            return [codex_bin(), "exec", "resume", "--json", "-c", 'approvals_reviewer="auto_review"',
-                    "-c", 'sandbox_mode="workspace-write"', *cap, session, prompt]
-        return [codex_bin(), "exec", "--json", "--cd", str(wiki), "--approve-for-me", *cap, prompt]
-    if agent == "claude":
+            cmd = [codex_bin(), "exec", "resume", "--json", "-c", 'approvals_reviewer="auto_review"',
+                   "-c", 'sandbox_mode="workspace-write"', *cap, session, prompt]
+        else:
+            cmd = [codex_bin(), "exec", "--json", "--cd", str(wiki), "--approve-for-me", *cap, prompt]
+    elif agent == "claude":
         cmd = [claude_bin(), "-p", prompt, "--output-format", "json", "--permission-mode", "auto"]
-        return cmd + (["--resume", session] if session else [])
-    return custom_command() + [prompt]
+        cmd += ["--resume", session] if session else []
+    else:
+        cmd = custom_command() + [prompt]
+    check_wrapper(cmd[0], cmd if agent == "custom" else [cmd[0], str(wiki), session or "", prompt],
+                  "name an .exe program in CONTINUE_INGESTION_CMD" if agent == "custom" else f"set {agent.upper()}_BIN to the .exe program")
+    return cmd
+
+
+def check_wrapper(program, texts, advice):
+    """Exit if `program` is a .cmd or .bat file that would garble one of `texts`: cmd.exe reads the command line again, and
+    can cut a text off or run a part of it. Python quotes only a text with a space or tab, and quotes protect the
+    characters & | < > ^."""
+    if os.name == "nt" and program.lower().rstrip(". ").endswith((".cmd", ".bat")):
+        for t in texts:
+            if re.search(r'["%\r\n]|^[^ \t]*[&|<>^][^ \t]*$', t):
+                sys.exit(f"{program} runs in cmd.exe, which would garble {t[:200]!r}: avoid quotes, percent signs, line breaks "
+                         f"and &, or {advice}")
 
 
 def custom_command():
     """The program and arguments of agent "custom" (tests and other agents) in $CONTINUE_INGESTION_CMD, split by the
     quoting rules of a POSIX shell: quote a path with spaces, apostrophes or backslashes. On Windows a backslash is kept
-    as it is, for paths such as C:\\Tools\\agent.exe."""
+    as it is, in quotes or not, for paths such as C:\\Tools\\agent.exe."""
     custom = os.environ.get("CONTINUE_INGESTION_CMD", "")
+    words = shlex.shlex(custom, posix=True)      # as shlex.split does
+    words.whitespace_split, words.commenters = True, ""
+    if os.name == "nt":
+        words.escape = ""
     try:
-        cmd = shlex.split(custom.replace("\\", "\\\\") if os.name == "nt" else custom)
+        cmd = list(words)
     except ValueError as e:
         sys.exit(f"cannot read CONTINUE_INGESTION_CMD {custom!r} ({e}): it is split like a shell command, so quote a path "
                  "with an apostrophe or a backslash in it")
@@ -481,30 +515,55 @@ def raise_open_file_limit():
     return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
 
 
-def read_lines(stream):
-    """The lines of an agent's output as they come, read in a thread: on Windows, Ctrl-C cannot interrupt a pipe read."""
-    lines = queue.Queue()
+def read_lines(proc):
+    """The lines of an agent's output (a binary pipe) as they come, read in a thread: on Windows, Ctrl-C cannot interrupt a
+    pipe read. They end with the pipe, or GRACE seconds after the agent if a program it started keeps the pipe open. An
+    error of the read is raised here."""
+    chunks, rest, end, left = queue.Queue(), [], None, threading.Event()
+    # \n, \r\n and a bare \r each end a line, as in a text-mode pipe, also when a chunk ends between \r and \n
+    decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True)
 
     def pump():
         try:
-            for line in stream:
-                lines.put(line)
-        finally:
-            lines.put(None)
+            for chunk in iter(lambda: proc.stdout.read1(65536), b""):
+                if not left.is_set():          # what such a program writes later is read, so that it can go on, and dropped
+                    chunks.put(chunk)
+            chunks.put(None)
+        except Exception as e:
+            chunks.put(e)
     threading.Thread(target=pump, daemon=True).start()
-    while True:
-        try:
-            line = lines.get(timeout=0.5)
-        except queue.Empty:
-            continue
-        if line is None:
-            return
-        yield line
+    try:
+        while True:
+            if end is None and proc.poll() is not None:
+                end = time.monotonic() + GRACE
+            elif end is not None and time.monotonic() >= end:
+                chunks.put(None)               # after all that was read so far
+            try:
+                chunk = chunks.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if isinstance(chunk, Exception):
+                raise chunk
+            text = decoder.decode(chunk or b"", final=chunk is None)
+            rest.append(text)
+            if chunk and "\n" not in text:     # a part of a long line
+                continue
+            *lines, last = "".join(rest).split("\n")
+            rest = [last]
+            for line in lines:
+                yield line + "\n"
+            if chunk is None:
+                if last:                       # a last line without its end, as it is
+                    yield last
+                return
+    finally:
+        left.set()
 
 
 def end_agent(proc):
     """End an agent that still runs when the loop stops early. After Ctrl-C, which a terminal sends to the agent too, it
-    has 10 s to finish. A second Ctrl-C ends it at once."""
+    has 10 s to finish. A second Ctrl-C ends it at once. On Windows the programs it started are ended with it, but not
+    those of an agent that has finished."""
     def finished(seconds):
         end = time.monotonic() + seconds
         while proc.poll() is None and time.monotonic() < end:
@@ -520,10 +579,18 @@ def end_agent(proc):
     except KeyboardInterrupt:
         pass
     signal.signal(signal.SIGINT, signal.SIG_IGN)    # a held Ctrl-C must not stop what follows
+    failed = None
     if os.name == "nt":                        # with the commands it started
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, **NO_WINDOW)
+        taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+        try:
+            code = subprocess.run([taskkill, "/T", "/F", "/PID", str(proc.pid)], capture_output=True, **NO_WINDOW).returncode
+            failed = code and f"exit code {code}"
+        except OSError as e:
+            failed = e
     proc.kill()
     proc.wait()
+    if failed:
+        print(f"taskkill failed ({failed}): programs that the agent started may still run", flush=True)
 
 
 def sleep_until(epoch, stop_file):
@@ -580,11 +647,25 @@ def run_loop(argv=None):
         ap.error("--max-subagents must be at least 1")
     wiki = a.wiki.expanduser().resolve()
     log_dir = (a.log_dir or Path.home() / ".cache/llm-wiki/continue-ingestion" / wiki.name).expanduser()
-    stop_file = git_path(wiki, "--git-dir") / "continue-ingestion.stop"
+    try:
+        stop_file, lock = git_path(wiki, "--git-dir") / "continue-ingestion.stop", lock_path(wiki)
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"cannot read {wiki} as a git repository:\n{e.stderr.strip()}")
+    except FileNotFoundError:
+        sys.exit("git is not installed, or not on the PATH")
     if a.stop:
         stop_file.write_text(dt.datetime.now().isoformat())
         print(f"stop requested: {stop_file}")
         return 0
+    with acquire_lock(lock):                   # first, so that no other loop changes what is read next; any exit releases it
+        stop_file.unlink(missing_ok=True)      # an old request: only now, because it may be meant for a loop that runs
+        try:
+            return run_phases(a, wiki, log_dir, stop_file)
+        except subprocess.CalledProcessError as e:     # git, which the loop runs between phases: say why, not where
+            sys.exit(f"git {' '.join(e.cmd[3:])} failed in {wiki}, so the loop stopped:\n{(e.stderr or '').strip()}")
+
+
+def run_phases(a, wiki, log_dir, stop_file):
     if a.resume_last:
         found = last_incomplete(log_dir / "loop.log")
         if not found:
@@ -597,11 +678,10 @@ def run_loop(argv=None):
     a.agent = a.agent or "codex"
     if git(wiki, "status", "--porcelain") and not a.resume:
         sys.exit("the wiki has uncommitted changes: commit or resolve them first (AGENTS.md, pre-existing changes)")
-    check_program(a.agent, [str(wiki), a.start or a.prompt, a.prompt])
+    for prompt in dict.fromkeys((a.start or a.prompt, a.prompt)):      # say now what would stop a run
+        command(a.agent, wiki, a.resume, prompt)
     if os.environ.get("CLAUDECODE"):
         print("warning: started inside a Claude Code session, which may end this loop with it: better use a terminal", flush=True)
-    lock = acquire_lock(lock_path(wiki))
-    stop_file.unlink(missing_ok=True)          # an old request; only now, because it may be meant for a loop that runs
     nofile = raise_open_file_limit()
     log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -645,10 +725,10 @@ def run_loop(argv=None):
             out_path = log_dir / f"{dt.datetime.now():%Y%m%d-%H%M%S}-run{runs}.out"
             with open(out_path, "w", **UTF8) as fh:
                 proc = subprocess.Popen(cmd, cwd=wiki, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, **UTF8,
+                                        stderr=subprocess.STDOUT,
                                         env=session_env(a.agent, a.max_subagents, a.wait_in_session,
                                                         a.refresh_search_index))
-                for line in read_lines(proc.stdout):
+                for line in read_lines(proc):
                     fh.write(line)
                     fh.flush()
                     if current is None and '"thread.started"' in line:
@@ -675,7 +755,7 @@ def run_loop(argv=None):
                 if not limited and LIMIT_WORDS.search(text):
                     limited = True
                 if limited and reset is None:
-                    reset = parse_reset_text(text, dt.datetime.now().astimezone())
+                    reset = parse_reset_text(text, dt.datetime.now().astimezone(), log)
             if after != before and not dirty:
                 phases, waits = phases + 1, 0
                 log(f"phase committed: {git(wiki, 'log', '-1', '--format=%h %s')}")
@@ -724,7 +804,6 @@ def run_loop(argv=None):
         if proc and proc.poll() is None:
             end_agent(proc)
         signal.signal(signal.SIGINT, signal.SIG_IGN)       # the rest is quick, and says how to continue
-        lock.close()
     if last_session and a.agent != "custom" and git(wiki, "status", "--porcelain"):
         reason += f". Uncommitted work belongs to session {last_session}: continue with --continue or --resume {last_session}"
     log(f"stopped: {reason}")

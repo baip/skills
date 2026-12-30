@@ -1,6 +1,7 @@
 """Tests for continue_ingestion.py (no network, no real agent): python3 -I test_continue_ingestion.py"""
-import datetime as dt, json, os, subprocess, sys, tempfile, threading, time, unittest
+import datetime as dt, json, os, queue, signal, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import continue_ingestion as ci
@@ -21,9 +22,23 @@ class ResetText(unittest.TestCase):
         self.assertEqual(self.at("resets 1am").date(), dt.date(2026, 11, 4))      # already past today
         self.assertEqual(self.at("Try again at 12:15 AM").strftime("%d %H:%M"), "04 00:15")
 
-    def test_zone_and_epoch_and_duration(self):
+    def test_named_zone(self):
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo("America/Chicago")
+        except Exception:
+            self.skipTest("no time zone data: python -m pip install tzdata")
         t = self.at("resets 7am (America/Chicago)")
         self.assertEqual(t.astimezone(dt.timezone(dt.timedelta(hours=-6))).hour, 7)
+
+    def test_zone_without_data(self):
+        """As on Windows without tzdata: the time is taken as this computer's, and the log says so."""
+        log = []
+        t = ci.parse_reset_text("resets 7am (Nowhere/Unknown)", self.now, log.append)
+        self.assertEqual(dt.datetime.fromtimestamp(t, EST).hour, 7)
+        self.assertRegex(log[0], r"no data for the time zone in .*7am \(Nowhere/Unknown\).*this computer's time")
+
+    def test_epoch_and_duration(self):
         self.assertEqual(ci.parse_reset_text("Claude AI usage limit reached|1793700000", self.now), 1793700000)
         self.assertEqual(self.at("try again in 2 hours 5 minutes"), self.now + dt.timedelta(hours=2, minutes=5))
         self.assertIsNone(self.at("you have reached the end of the queue"))
@@ -70,6 +85,14 @@ class Outputs(unittest.TestCase):
             self.assertEqual(ci.codex_limit(0, Path(d)), (False, None))
             self.assertEqual(ci.codex_limit(0, Path(d), threshold=90), (True, 1793800000))
 
+    def test_codex_limit_reads_the_codex_home(self):
+        row = {"timestamp": "2026-11-04T11:00:00Z", "payload": {"rate_limits": {"primary": {"used_percent": 100, "resets_at": 7}}}}
+        with tempfile.TemporaryDirectory() as d:
+            day = Path(d, "sessions/2026/11/04"); day.mkdir(parents=True)
+            (day / "rollout-x.jsonl").write_text(json.dumps(row))
+            with mock.patch.dict(os.environ, CODEX_HOME=d):
+                self.assertEqual(ci.codex_limit(0), (True, 7))
+
 
 FAKE = r'''# fake agent: the file in $PLAN lists one action per run (commit, limit, dirty, idle)
 import os, signal, subprocess, sys, time
@@ -98,8 +121,17 @@ elif act == "interrupt":
     # Windows: Ctrl-C reaches every process of the console, so the test gives the loop a console of its own
     os.kill(0, signal.CTRL_C_EVENT) if os.name == "nt" else os.kill(os.getppid(), signal.SIGINT)
     time.sleep(1)
+elif act == "holds":                     # ends, but a program it started keeps its output open
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(40)"], cwd=sys.prefix)
+    Path(state + ".child").write_text(str(child.pid))
+    sys.stdout.write("first line\nlast words \u2192 no line end"); sys.stdout.flush()
 elif act in ("deaf", "burst"):          # says nothing and ignores Ctrl-C, pressed once or held down
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if os.name == "nt":                  # with a command of its own that ignores it too, outside the wiki's folder
+        child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                                  "print('ready', flush=True); time.sleep(60)"], stdout=subprocess.PIPE, cwd=sys.prefix)
+        child.stdout.readline()
+        Path(state + ".child").write_text(str(child.pid))
     Path(state + ".pid").write_text(str(os.getpid()))
     for _ in range(8 if act == "burst" else 1):
         os.kill(0, signal.CTRL_C_EVENT) if os.name == "nt" else os.kill(os.getppid(), signal.SIGINT)
@@ -291,6 +323,28 @@ class AgentPrograms(unittest.TestCase):
         finally:
             sys.platform, ci.platform.machine = real_system, real_machine
 
+    @unittest.skipUnless(os.name == "nt", "only Windows looks in the current folder")
+    def test_a_program_in_the_current_folder_is_not_used(self):
+        here, old = str(Path(self.add("here/codex.exe")).parent), os.getcwd()
+        self.add("here/codex.cmd")
+        switch = os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)     # some terminals set it, and Python 3.12+ obeys
+        os.chdir(here)
+        try:
+            with self.assertRaisesRegex(SystemExit, "codex not found"):
+                ci.codex_bin()
+            wrapper = self.add("bin/codex.cmd")
+            self.add("bin/codex")                              # npm's script for a POSIX shell, which Windows cannot run
+            self.finds(ci.codex_bin, wrapper)
+            self.finds(ci.codex_bin, self.add("bin/codex.exe"))
+            os.environ["PATH"] = f'{here};"{Path(self.d, "bin")}"'
+            self.finds(ci.codex_bin, str(Path(here, "codex.exe")))              # it is on the PATH
+            os.environ["PATH"] = f';"{Path(self.d, "bin")}"'
+            self.finds(ci.codex_bin, str(Path(self.d, "bin/codex.exe")))
+        finally:
+            os.chdir(old)
+            if switch is not None:
+                os.environ["NoDefaultCurrentDirectoryInExePath"] = switch
+
     @unittest.skipIf(os.name == "nt", "the ChatGPT app's place on macOS")
     def test_codex_in_the_app_bundle(self):
         self.finds(ci.codex_bin, self.add("app/codex"))
@@ -336,10 +390,56 @@ class RefusedStart(unittest.TestCase):
         finally:
             lock.close()
 
+    def test_state_is_read_under_the_lock(self):
+        """Another loop cannot change the log or the wiki between the checks and the start. --stop still works."""
+        real, lock, seen = ci.last_incomplete, ci.lock_path(self.wiki), []
+
+        def read(log):
+            with self.assertRaisesRegex(SystemExit, "another loop"):
+                ci.acquire_lock(lock)
+            seen.append(ci.main([str(self.wiki), "--stop"]))
+        ci.last_incomplete = read
+        try:
+            self.refused("nothing to continue", "--continue")
+        finally:
+            ci.last_incomplete = real
+        self.assertEqual(seen, [0])
+        ci.acquire_lock(lock).close()                  # the refused start released it
+
     def test_missing_program(self):
         nowhere = str(Path(self.tmp.name, "nowhere.exe"))
         self.refused("CLAUDE_BIN is set to .*not an executable program", "--agent", "claude", CLAUDE_BIN=nowhere)
         self.refused("CODEX_BIN is set to .*not an executable program", "--agent", "codex", CODEX_BIN=nowhere)
+
+    def test_a_folder_that_is_no_git_repository(self):
+        self.wiki = Path(self.tmp.name, "plain"); self.wiki.mkdir()
+        self.refused("cannot read .*plain as a git repository:\nfatal", "--agent", "custom", CONTINUE_INGESTION_CMD="x",
+                     GIT_CEILING_DIRECTORIES=str(Path(self.tmp.name).resolve()))   # not a repository around the temp folder
+
+    def test_a_repository_that_git_cannot_read(self):
+        """A damaged index: git's own message, not a traceback."""
+        index = Path(ci.git_path(self.wiki, "--git-dir"), "index")
+        index.write_bytes(b"DIRC\0\0\0\2")
+        self.refused("git status --porcelain failed in .*, so the loop stopped:\n.*index", "--agent", "custom",
+                     CONTINUE_INGESTION_CMD="x")
+
+    def test_git_that_fails_on_the_second_look(self):
+        real, calls = ci.git_path, []
+
+        def flaky(wiki, flag):
+            calls.append(flag)
+            if len(calls) > 1:
+                raise subprocess.CalledProcessError(128, ["git"], "", "fatal: gone meanwhile")
+            return real(wiki, flag)
+        ci.git_path = flaky
+        try:
+            self.refused("cannot read .* as a git repository:\nfatal: gone meanwhile", "--agent", "custom",
+                         CONTINUE_INGESTION_CMD="x")
+        finally:
+            ci.git_path = real
+
+    def test_missing_git(self):
+        self.refused("git is not installed", "--agent", "custom", PATH=self.tmp.name)
 
     def test_custom_command_that_cannot_be_split(self):
         self.refused("cannot read CONTINUE_INGESTION_CMD", "--agent", "custom", CONTINUE_INGESTION_CMD="/opt/o'brien/agent.sh")
@@ -351,9 +451,14 @@ class RefusedStart(unittest.TestCase):
         for prompt in ('Ingest "Heat & Mass"', "100% of X", "one\ntwo", "a&b", "A\u3000&B"):
             with self.subTest(prompt):
                 self.refused("cmd.exe", "--agent", "codex", "--start", prompt, CODEX_BIN=str(wrapper))
+        self.refused("cmd.exe", "--agent", "codex", "--resume", "S&1", CODEX_BIN=str(wrapper))
+        self.refused("cmd.exe", "--agent", "custom", "--start", "a&b", CONTINUE_INGESTION_CMD=f"'{wrapper}'")
+        self.refused("cmd.exe", "--agent", "custom", CONTINUE_INGESTION_CMD=f"'{wrapper}' a^b")
+        self.refused("cmd.exe", "--agent", "custom", CONTINUE_INGESTION_CMD=f"'{wrapper.parent}\\R&D\\agent.cmd'")   # its own path
         real, ci.codex_bin = ci.codex_bin, lambda: str(wrapper)
         try:
-            ci.check_program("codex", [r"C:\wiki", "Ingest Heat & Mass"])            # quoted by Python
+            ci.command("codex", r"C:\wiki", None, "Ingest Heat & Mass")              # quoted by Python
+            ci.command("codex", r"C:\wiki", "S1", "p")                               # the loop's own arguments pass
         finally:
             ci.codex_bin = real
         self.wiki = Path(self.tmp.name, "R&D")
@@ -374,8 +479,14 @@ class CustomCommand(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "cannot read CONTINUE_INGESTION_CMD"):
                     ci.command("custom", None, None, "p")
             if os.name == "nt":
-                os.environ["CONTINUE_INGESTION_CMD"] = r'C:\tools\agent.exe "C:\a b\c.py"'
-                self.assertEqual(ci.command("custom", None, None, "p"), [r"C:\tools\agent.exe", r"C:\a b\c.py", "p"])
+                for text, words in ((r'C:\tools\agent.exe "C:\a b\c.py"', [r"C:\tools\agent.exe", r"C:\a b\c.py"]),
+                                    (r"'C:\a b\agent.exe' x", [r"C:\a b\agent.exe", "x"]),
+                                    (r"""'\\srv\a b\c.exe' "\\srv\a b" \\srv\c""", [r"\\srv\a b\c.exe", r"\\srv\a b", r"\\srv\c"]),
+                                    ("C:\\a\\ \"C:\\a b\\\" 'C:\\a b\\'", ["C:\\a\\", "C:\\a b\\", "C:\\a b\\"]),
+                                    ('x "" # y', ["x", "", "#", "y"])):
+                    with self.subTest(text):
+                        os.environ["CONTINUE_INGESTION_CMD"] = text
+                        self.assertEqual(ci.command("custom", None, None, "p"), words + ["p"])
         finally:
             os.environ.pop("CONTINUE_INGESTION_CMD") if old is None else os.environ.__setitem__("CONTINUE_INGESTION_CMD", old)
 
@@ -431,6 +542,7 @@ class Loop(unittest.TestCase):
             self.envs = (aux / "state.env").read_text(encoding="utf-8").splitlines()
             self.waited = (aux / "state.late").exists()
             self.agent_pid = int((aux / "state.pid").read_text()) if (aux / "state.pid").exists() else None
+            self.child_pid = int((aux / "state.child").read_text()) if (aux / "state.child").exists() else None
             return commits, (aux / "log/loop.log").read_text(encoding="utf-8")
 
     def test_text_outside_the_ansi_code_page(self):
@@ -463,9 +575,9 @@ class Loop(unittest.TestCase):
         self.assertIn("uncommitted changes", log)
 
     def test_after_phase(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(suffix=" a b") as d:
             marker = Path(d, "hook")
-            commits, log = self.run_plan(["commit", "commit", "idle"], "--after-phase", f"echo x >> {marker}",
+            commits, log = self.run_plan(["commit", "commit", "idle"], "--after-phase", f'echo x >> "{marker}"',
                                          "--after-phase", "false")
             self.assertEqual(marker.read_text().count("x"), 2)
         self.assertEqual(commits, 2)
@@ -516,12 +628,26 @@ class Loop(unittest.TestCase):
                 self.assertEqual(self.proc.returncode, 0)
                 self.assertFalse(self.waited)
                 self.assertFalse(process_alive(self.agent_pid))
+                if os.name == "nt":
+                    self.assertFalse(process_alive(self.child_pid), "a command of the agent still runs")
+
+    @unittest.skipUnless(os.name == "nt", "a console is a Windows feature")
+    def test_a_held_ctrl_c_does_not_reach_git(self):
+        code = ("import ctypes, os, signal, sys, threading, time; sys.path.insert(0, sys.argv[1]); import continue_ingestion as ci\n"
+                "ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False); signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "def hold():\n"
+                "    while True: os.kill(0, signal.CTRL_C_EVENT); time.sleep(0.1)\n"
+                "threading.Thread(target=hold, daemon=True).start()\n"
+                "print(ci.git('.', '-c', 'alias.slow=!sleep 1; echo done', 'slow'))")
+        p = subprocess.run([sys.executable, "-c", code, str(Path(ci.__file__).parent)], capture_output=True, text=True,
+                           timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(p.stdout.strip(), "done", p.stderr)
 
     def test_program_gone_between_phases(self):
         real, calls = ci.command, []
         def command(*a):
             calls.append(a)
-            return real(*a) if len(calls) == 1 else sys.exit("claude not found")
+            return real(*a) if len(calls) <= 2 else sys.exit("claude not found")       # the check at the start, run 1
         ci.command = command
         try:
             commits, log = self.run_plan(["commit", "commit"])
@@ -537,7 +663,7 @@ class Loop(unittest.TestCase):
             real, calls = ci.command, []
             def command(*a):
                 calls.append(a)
-                return real(*a) if len(calls) == 1 else [str(broken)]
+                return real(*a) if len(calls) <= 2 else [str(broken)]                  # the check at the start, run 1
             ci.command = command
             try:
                 commits, log = self.run_plan(["commit", "commit"])
@@ -547,21 +673,41 @@ class Loop(unittest.TestCase):
         self.assertIn(f"program {broken}", log)
         self.assertRegex(log.splitlines()[-1], r" stopped: \S")
 
+    @unittest.skipUnless(os.name == "nt", "only cmd.exe reads the command line again")
+    def test_program_replaced_by_a_wrapper_between_phases(self):
+        """An update removes the .exe, and the program found next is npm's .cmd: the run's own command is checked."""
+        with tempfile.TemporaryDirectory() as d:
+            wrapper, ran = Path(d, "agent.cmd"), Path(d, "ran")
+            wrapper.write_text(f'@echo x>"{ran}"\n')
+            real, calls = ci.command, []
+
+            def command(*a):
+                calls.append(a)
+                if len(calls) == 3:                    # after the check at the start and run 1
+                    os.environ["CONTINUE_INGESTION_CMD"] = f"'{wrapper}'"
+                return real(*a)
+            ci.command = command
+            try:
+                commits, log = self.run_plan(["commit", "commit"], "--prompt", "a&b")
+            finally:
+                ci.command = real
+            self.assertFalse(ran.exists())
+        self.assertEqual(commits, 1)
+        self.assertRegex(log.splitlines()[-1], "stopped: .*agent.cmd runs in cmd.exe, which would garble 'a&b'")
+
     def test_an_error_during_a_run_names_its_session(self):
         """Not the session of the phase before, whose work is committed."""
         real, calls = (ci.command, ci.read_lines), []
-        def lines(stream):
-            calls.append(1); got = list(real[1](stream))
+        def lines(proc):
+            calls.append(1); got = list(real[1](proc))
             if len(calls) == 2:
                 raise OSError(28, "No space left on device")
             return got
-        old = os.environ.get("CLAUDE_BIN"); os.environ["CLAUDE_BIN"] = sys.executable       # any program that exists
         ci.command, ci.read_lines = lambda agent, *a: real[0]("custom", *a), lines
         try:
             commits, log = self.run_plan(["commit", "dirty"], "--agent", "claude")
         finally:
             ci.command, ci.read_lines = real
-            os.environ.pop("CLAUDE_BIN") if old is None else os.environ.__setitem__("CLAUDE_BIN", old)
         self.assertEqual(commits, 1)
         first, second = [s.split()[-1] for s in log.splitlines() if " session " in s and "run " not in s and "stopped" not in s]
         stopped = log.splitlines()[-1]
@@ -569,19 +715,94 @@ class Loop(unittest.TestCase):
         self.assertIn(f"--resume {second}", stopped)
         self.assertNotIn(first, stopped)
 
-    def test_a_read_error_does_not_hang(self):
-        def broken():
-            yield "one\n"
-            raise OSError("test")
-        hook, threading.excepthook = threading.excepthook, lambda *a: None
-        try:
-            got = []
-            reader = threading.Thread(target=lambda: got.extend(ci.read_lines(broken())), daemon=True)
-            reader.start(); reader.join(20)
-            self.assertFalse(reader.is_alive())
-            self.assertEqual(got, ["one\n"])
-        finally:
-            threading.excepthook = hook
+    def test_a_read_error_reaches_the_loop(self):
+        """It is not the end of the output, which would pass for a finished run."""
+        class Broken:
+            left = [b"\x92 two\r\n", b"one\n\xe2\x86"]        # a character in two parts
+            stdout = property(lambda self: self)
+
+            def poll(self):
+                return 0
+
+            def read1(self, n):
+                if self.left:
+                    return self.left.pop()
+                raise OSError("test")
+        got = []
+        with self.assertRaisesRegex(OSError, "test"):
+            for line in ci.read_lines(Broken()):
+                got.append(line)
+        self.assertEqual(got, ["one\n", "\u2192 two\n"])
+
+    def test_a_bare_carriage_return_ends_a_line_as_it_comes(self):
+        """As in a text-mode pipe: a progress line that ends in \\r alone is not held back until a \\n, which may never come
+        before Ctrl-C, and \\r\\n split between two reads is one line end."""
+        go = threading.Event()
+
+        class Agent:
+            chunks = [b'{"type":"thread.started"}\r', b"progress\r", b"more\r", b"\nlast\r"]
+            stdout = property(lambda self: self)
+
+            def poll(self):
+                return None if self.chunks or not go.is_set() else 0
+
+            def read1(self, n):
+                if len(self.chunks) == 1:
+                    go.wait(30)                       # the agent is still running and writes nothing more for now
+                return self.chunks.pop(0) if self.chunks else b""
+        lines = ci.read_lines(Agent())
+        self.assertEqual(next(lines), '{"type":"thread.started"}\n')
+        self.assertEqual(next(lines), "progress\n")
+        go.set()
+        self.assertEqual(list(lines), ["more\n", "last\n"])
+
+    def test_output_after_the_last_read_is_dropped(self):
+        """A program that outlives its agent may write for hours: what it writes is read, but not kept."""
+        go, done, queues = threading.Event(), threading.Event(), []
+
+        class Helper:
+            chunks = [b"last ", b"words"] + [b"x" * 65536] * 64
+            stdout = property(lambda self: self)
+
+            def poll(self):
+                return 0
+
+            def read1(self, n):
+                if len(self.chunks) == 64:
+                    go.wait(30)
+                if self.chunks:
+                    return self.chunks.pop(0)
+                done.set()
+                return b""
+
+        class Queue(queue.Queue):
+            def __init__(self):
+                super().__init__(); queues.append(self)
+        with mock.patch.object(ci, "GRACE", 0.1), mock.patch.object(ci.queue, "Queue", Queue):
+            self.assertEqual(list(ci.read_lines(Helper())), ["last words"])     # a last line without its end, as it is
+        go.set()
+        self.assertTrue(done.wait(30), "the helper's output is no longer read")
+        self.assertLessEqual(queues[0].qsize(), 2)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows uses taskkill")
+    def test_the_agent_is_ended_when_taskkill_fails(self):
+        old = signal.getsignal(signal.SIGINT)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+        for result, why in ((mock.Mock(side_effect=FileNotFoundError("no taskkill")), "no taskkill"),
+                            (mock.Mock(return_value=mock.Mock(returncode=5)), "exit code 5")):
+            proc = mock.Mock(pid=0, poll=mock.Mock(side_effect=KeyboardInterrupt))
+            with self.subTest(why), mock.patch.object(ci.subprocess, "run", result), mock.patch("builtins.print") as said:
+                ci.end_agent(proc)
+                proc.kill.assert_called_once_with()
+                self.assertIn(why, said.call_args[0][0])
+
+    def test_a_program_that_outlives_its_agent_does_not_hold_the_loop(self):
+        from prune_sessions import process_alive
+        commits, log = self.run_plan(["holds"], own_process=True)
+        self.assertTrue(process_alive(self.child_pid), "the loop waited for it, or ended it")
+        os.kill(self.child_pid, signal.SIGTERM)
+        self.assertEqual(self.proc.returncode, 0, self.proc.stderr.decode("utf-8", "replace"))
+        self.assertIn("no new commit and no usage limit: last words \u2192 no line end", log)
 
     def test_start_prompt_only_first(self):
         commits, log = self.run_plan(["limit", "commit", "commit", "idle"], "--start", "Ingest the collection X")
