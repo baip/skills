@@ -160,7 +160,9 @@ Lint checks the line format, outcome, basis length and links.
   `--session ID` selects only the session with that full ID, of any kind, if it is closed and idle for `--hours`. For
   ingestion done by hand in a session that started in a parent folder of the wiki, pass that folder with it.
   A Claude Code session still open is never selected, but an open Codex window idle that long is, so close it first.
-  Codex subagent and auto-review threads whose session is already gone are selected too, as orphans.
+  Codex subagent and auto-review threads whose session is already gone, or that name none, are selected too, as orphans.
+  While one that names no session is recent, no session in its wiki counts as idle. Python before 3.14 cannot read
+  compressed (.zst) rollouts, where Codex records the session of an auto-review thread: the script says how many.
   To begin a new batch the same way, add `--start "Ingest the Zotero collection <name>"`: only the first session gets
   that request, and every later one gets "Continue ingestion".
   The qmd index is refreshed before queries, not during ingestion: readers and integrators search with
