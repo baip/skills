@@ -42,8 +42,19 @@ Policy (schema) changes still start in a wiki, where a real ingest or audit show
 
 1. Diff the source wiki's `AGENTS.md` against `assets/wiki-template/AGENTS.md` and port policy changes by hand, keeping
    the placeholders and neutral examples.
-2. Smoke test from the installed path: `python3 ~/.claude/skills/llm-wiki-zotero/scripts/init_wiki.py "$TMPDIR/w"
-   --audience "test" --git none --library user:1` must report tool tests OK and strict lint OK; then delete it.
+2. Smoke test from the installed path, in a POSIX shell or in Windows PowerShell:
+
+   ```sh
+   t=$(mktemp -d) &&
+   python3 ~/.claude/skills/llm-wiki-zotero/scripts/init_wiki.py "$t/w" --audience "test" --git none --library user:1
+   ```
+
+   ```powershell
+   $t = Join-Path $env:TEMP ([guid]::NewGuid()); mkdir $t
+   python "$HOME/.claude/skills/llm-wiki-zotero/scripts/init_wiki.py" "$t/w" --audience "test" --git none --library user:1
+   ```
+
+   It must report tool tests OK and strict lint OK; then delete the folder `$t`.
    After a change to `init_wiki.py`, also run `python3 -I scripts/test_init_wiki.py`.
 3. `python3 ../package.py --list llm-wiki-zotero`, then `python3 ../package.py llm-wiki-zotero`.
 

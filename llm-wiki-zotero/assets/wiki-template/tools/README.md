@@ -7,7 +7,7 @@ without changing the policy. Set up {{DATE}} ({{ENVIRONMENT}}).
 
 | Tool | What it does |
 |---|---|
-| `zot.py` | Read-only Zotero client. It sends GET requests to Zotero's local API (Zotero 7+, Settings → Advanced → "Allow other applications on this computer to communicate with Zotero") and, if Better BibTeX is installed, one read-only RPC method for citation keys. Its only wiki write is `stamp`. The data directory comes from `$ZOTERO_DATA_DIR`, else the Zotero profile's setting, else `~/Zotero` |
+| `zot.py` | Read-only Zotero client. It sends GET requests to Zotero's local API (Zotero 7+, Settings → Advanced → "Allow other applications on this computer to communicate with Zotero") and, if Better BibTeX is installed, one read-only RPC method for citation keys. Its only wiki writes are `stamp` and the review items that `stamp` and `changed --queue` add to `pending.md`. The data directory comes from `$ZOTERO_DATA_DIR`, else the Zotero profile's setting, else `~/Zotero` |
 | `wikilint.py [--strict] [--since REV]` | Structural and metadata validation (`--since REV` lists every error but only counts warnings, with details for pages changed since REV: the form to use during work), including explicit `corporate_authors` declarations for organization names in `authors`. It exits 1 on errors; `--strict` (the completion gate) also fails on warnings and open `pending.md` items. Its `tools` warning compares `tools/*.py` with the installed skill (`$ZOTERO_LLM_WIKI_SKILL`, else `~/.claude/skills/llm-wiki-zotero`) |
 | `review.py` | Wiki-side review queue: `touched PAGE…` and `since REV --queue` queue the dependents of pages whose content changed (`since` lists *additive* edits, which only insert lines, without propagating them, except inserted `[!contradiction]`/`[!stale]` callouts); `done PAGE… --outcome corrected\|unchanged\|not-affected --basis TEXT [--cause ID]` resolves items into the ledger `reviewed.md`, and a resolved (page, cause) is never re-queued; `restated PAGE --phrase TEXT…` queues every other page whose body (outside code and link-list sections) still contains a phrase of a corrected claim, matching case- and whitespace-insensitively; `list [--context]` groups open items by page and counts resolutions, and with `--context` prints the lines of each page that cite the changed page, which a review reads first |
 | `catalog.py [--apply] \| --nav \| --adopt-index-summaries [--apply]` | Generated bookkeeping: re-derives each page's `sources:` from its body, and writes every `index.md` line below the preamble from the pages (display from the title or `# ` heading, summary from the `summary:` field, metadata generated). `--nav` prints the index preamble and Topics section, the session-start read. `--adopt-index-summaries` is the one-time migration that copies index-line summaries into `summary:` fields. Lint warns (`catalog`) while anything is out of date, and (`summary`) for a page without a summary |
@@ -85,11 +85,13 @@ Lint checks the line format, outcome, basis length and links.
 
 - `pending.md` and `reviewed.md` updates take exclusive locks (the ledger is written first). The lock file is in the system temp directory, keyed by path, not in
   the (possibly cloud-synced) wiki. Locking uses `fcntl` on macOS and Linux and `msvcrt` on Windows. They then replace the file atomically (temp file plus `os.replace`). `stamp` and `relink.py` also write atomically.
-- On Windows a cloud-sync client can hold a file for a moment; the tools then retry the replacement for about 4 s. If a
-  `review.py done` or `resolve` still stops partway, run the same command again: it closes what is still open, and
-  `resolve` lists the lines already done as matching no open item. An item with a cause gets no second ledger record,
-  unless the outcome or basis differs; one without a cause gets a second one if the rerun falls on a later date.
+- On Windows a cloud-sync client can hold a file for a moment; the tools then retry to read or replace it for about 4 s. If a
+  `review.py resolve` or `done --cause ID` still stops partway, run the same command again: it closes what is still open, and
+  `resolve` lists the lines already done as matching no open item. Repeat a `done` without `--cause` once per cause you
+  reviewed (`review.py list` shows them), with `--cause ID`: without it, it also closes what was queued since. An item
+  with a cause gets no second ledger record, unless the outcome or basis differs; one without a cause gets a second one if the rerun falls on a later date.
 - Locks only coordinate processes on **one machine**. Do not run tools against the same wiki from two computers at once.
+  Processes share a lock only if they run as the same user with the same temp folder (`TMPDIR`; on Windows `TEMP`).
 
 ## Reading PDFs (AGENTS.md §7)
 
@@ -143,8 +145,8 @@ Lint checks the line format, outcome, basis length and links.
   phase's instructions to the batch state file (phase, start revision, items, integrator groups, cache paths), and stop,
   telling the user to start a new session with "Continue ingestion". The user never writes a handoff prompt. With no
   batch folder under `~/.cache/llm-wiki/<wiki>/`, nothing is pending: ask what to ingest.
-  To run phases back to back without anyone at the keyboard, run `python3
-  ~/.claude/skills/llm-wiki-zotero/scripts/continue_ingestion.py <wiki> --agent codex|claude` in a terminal (not from an
+  To run phases back to back without anyone at the keyboard, run
+  `python3 "{{SKILL_DIR}}/scripts/continue_ingestion.py" <wiki> --agent codex|claude` in a terminal (not from an
   agent session). It starts a fresh headless session per phase with that prompt and goes on while each phase commits.
   After a usage limit it waits for the reset (stopping if that is more than 6 hours away) and resumes the same session.
   Keep the terminal open and the computer awake. On Windows, start a Codex loop from a
@@ -167,7 +169,7 @@ Lint checks the line format, outcome, basis length and links.
   40 readers ran and left other apps unresponsive). `--refresh-search-index` sets `LLM_WIKI_REFRESH_SEARCH=1`, which
   has each phase's checks runner refresh it, and `--after-phase "qmd embed"` embeds outside the agent's sandbox, which
   blocks the GPU. Join commands in `--after-phase` with `&&`, not `&`: a single `&` runs the first one in the
-  background, into the next phase.
+  background, into the next phase, and in `cmd.exe` on Windows it runs the second one even if the first failed.
   After a stop that leaves uncommitted work, such as exhausted credits, fix the cause and rerun with `--resume
   <session>`, which the stop message names, or with `--continue`, which finds that session in the loop's log.
   Each session starts with `LLM_WIKI_AGENT` set to its agent, so it can pick its entry in the batch state's
@@ -267,6 +269,9 @@ use `tools/search.py`.
   qmd embed
   ```
 
+  The shell commands in this section are for a POSIX shell: on Windows, run them in Git Bash, except `ln -s`, which
+  copies the folder there. Make that link in PowerShell, with `New-Item -ItemType Junction -Path .qmd -Target <full path>`.
+
 - **Before each query session**: `python3 -I tools/search.py --index-age` says whether the index is behind the pages.
   If it is, `qmd update && qmd embed` re-index and re-embed only pages that changed (the first run after an ingestion
   batch embeds all its new pages). **Now and then**, for example weekly: `qmd cleanup`, which drops what no longer
@@ -303,6 +308,9 @@ wiki needs:
   network_access = true
   writable_roots = ["<git directory, if outside this folder>", "<skill folder, resolved>", "<home>/.cache/qmd", "<home>/.cache/llm-wiki"]
   ```
+
+  On Windows, write these paths with forward slashes or in single quotes: in double quotes, TOML takes a backslash for
+  an escape.
 
   Some Codex versions keep `.git` folders read-only even inside writable roots; if a commit is refused, approve it
   to run outside the sandbox when Codex asks.

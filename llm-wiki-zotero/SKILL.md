@@ -22,10 +22,11 @@ This skill does two things:
 
 Check, and fix with the user, the things setup depends on:
 
-- **Zotero is running** and its local API answers: `curl -s http://127.0.0.1:23119/api/users/0/items/top?limit=1`. If
-  not, ask the user to start Zotero 7+ and tick Settings → Advanced → "Allow other applications on this computer to
-  communicate with Zotero". Do not work around a closed Zotero by reading its database: the wiki's policy is to read
-  Zotero only through its API, never `zotero.sqlite`.
+- **Zotero is running** and its local API answers: `curl -s --noproxy 127.0.0.1 "http://127.0.0.1:23119/api/users/0/items/top?limit=1"`
+  (in Windows PowerShell `curl.exe`, since `curl` is another command there). If not, ask the user to start
+  Zotero 7+ and tick Settings → Advanced → "Allow other applications on this computer to communicate with Zotero". Do
+  not work around a closed Zotero by reading its database: the wiki's policy is to read Zotero only through its API,
+  never `zotero.sqlite`.
 - **PDF pages can be viewed.** The wiki's reading rule is to look at rendered pages (figures, tables and equations as
   printed), not only extracted text. The wiki's `zot.py render` turns pages into PNG files with poppler (`pdftoppm`,
   `pdfinfo`), and the agent views them as images, so it needs poppler and an agent that can view a local image file
@@ -33,6 +34,8 @@ Check, and fix with the user, the things setup depends on:
   the user's platform; if they decline, or the agent cannot view images, readings are recorded as
   `read_mode: text-index`.
 - **Python 3.9+** is available as `python3` (on Windows perhaps only as `python` or `py -3`: use that name instead).
+  Nothing else is needed. On Windows, `python -m pip install tzdata` lets `continue_ingestion.py` read a usage limit's
+  reset time in another time zone than the computer's.
 - **This skill is installed**, not run from a temporary or one-off copy: at `~/.claude/skills/llm-wiki-zotero` (a
   symlink to a clone works, and picks up updates), or in any folder named by the environment variable
   `ZOTERO_LLM_WIKI_SKILL` (set it in the shell profile so later sessions see it too). OpenCode also finds skills in
@@ -122,7 +125,9 @@ the template's README rows for the tools that changed: show those to the user an
 If the user's schema has diverged from the template, compare the two and propose changes; the schema is theirs
 (AGENTS.md §1, §8.6). Before upgrading, run `git status`: uncommitted changes of unknown authorship are the user's to
 resolve first (AGENTS.md §2.10). An upgrade overwrites uncommitted hand edits to the tools, and in a git repository it makes no
-backup of them.
+backup of them. It stops if a tool has staged changes, or if the wiki has a `.git` that git cannot use
+(as on another computer, where a separate git directory's pointer leads nowhere): upgrade there from the computer that
+has the git directory.
 
 ## What not to do
 
