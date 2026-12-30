@@ -39,9 +39,9 @@ On Windows, use `py -3 -I tools/<tool> …` (or `python`) wherever this file say
 ## Changing a tool (AGENTS.md §12)
 
 1. Edit the tool in `{{SKILL_DIR}}/assets/wiki-template/tools/`, add a test to `test_tools.py` there, and run
-   `python3 -I {{SKILL_DIR}}/assets/wiki-template/tools/test_tools.py`.
+   `python3 -I "{{SKILL_DIR}}/assets/wiki-template/tools/test_tools.py"`.
 2. If the skill folder is a git clone (or a link to one), commit the change there.
-3. From the wiki root, `python3 {{SKILL_DIR}}/scripts/init_wiki.py --upgrade-tools . [--trailer "LINE"]`: it replaces the
+3. From the wiki root, `python3 "{{SKILL_DIR}}/scripts/init_wiki.py" --upgrade-tools . [--trailer "LINE"]`: it replaces the
    changed tools, runs the tests and the linter (errors only), appends a `fix` entry to `log.md` and commits the tools and
    the log. It prints the template's rows of this README that differ from yours; update the rows that apply.
 
@@ -76,7 +76,14 @@ items. A (page, cause) in the ledger is never queued again.
 - `pending.md` and `reviewed.md` updates take exclusive locks (`fcntl` on macOS and Linux, `msvcrt` on Windows); the
   lock file is in the system temp directory, keyed by path, not in the (possibly cloud-synced) wiki. Files are then
   replaced atomically (temp file plus `os.replace`), in UTF-8 with LF line endings on every system.
+- On Windows a cloud-sync client can hold a file for a moment; the tools then retry to read or replace it for about
+  4 s. If a `review.py resolve` or `done --cause ID` still stops partway, run the same command again: it closes what is
+  still open, and `resolve` lists the lines already done as matching no open item. Repeat a `done` without `--cause` once
+  per cause you reviewed (`review.py list` shows them), with `--cause ID`: without it, it also closes what was queued
+  since. An item with a cause gets no second ledger record,
+  unless the outcome or basis differs; one without a cause gets a second one if the rerun falls on a later date.
 - Locks only coordinate processes on **one machine**. Do not run tools against the same wiki from two computers at once.
+  Processes share a lock only if they run as the same user with the same temp folder (`TMPDIR`; on Windows `TEMP`).
 
 ## Reading documents (AGENTS.md §7)
 
@@ -126,8 +133,8 @@ items. A (page, cause) in the ledger is never queued again.
   corrections): commit the checkpoint, write the next phase's instructions to the batch state file (phase, start
   revision, items, integrator groups, cache paths), and stop, telling the user to start a new session with "Continue
   ingestion". With no batch folder under `~/.cache/llm-wiki/<wiki>/`, nothing is pending.
-  To run phases back to back without anyone at the keyboard, run `python3
-  ~/.claude/skills/llm-wiki-main/scripts/continue_ingestion.py <wiki> --agent codex|claude` in a terminal (not from
+  To run phases back to back without anyone at the keyboard, run
+  `python3 "{{SKILL_DIR}}/scripts/continue_ingestion.py" <wiki> --agent codex|claude` in a terminal (not from
   an agent session). It starts a fresh headless session per phase with that prompt and goes on while each phase commits.
   After a usage limit it waits for the reset (stopping if that is more than 6 hours away) and resumes the same session.
   Keep the terminal open and the computer awake. On Windows, start a Codex loop from a
@@ -150,7 +157,7 @@ items. A (page, cause) in the ledger is never queued again.
   40 readers ran and left other apps unresponsive). `--refresh-search-index` sets `LLM_WIKI_REFRESH_SEARCH=1`, which
   has each phase's checks runner refresh it, and `--after-phase "qmd embed"` embeds outside the agent's sandbox, which
   blocks the GPU. Join commands in `--after-phase` with `&&`, not `&`: a single `&` runs the first one in the
-  background, into the next phase.
+  background, into the next phase, and in `cmd.exe` on Windows it runs the second one even if the first failed.
   After a stop that leaves uncommitted work, such as exhausted credits, fix the cause and rerun with `--resume
   <session>`, which the stop message names, or with `--continue`, which finds that session in the loop's log.
   Each session starts with `LLM_WIKI_AGENT` set to its agent, so it can pick its entry in the batch state's
@@ -194,9 +201,9 @@ items. A (page, cause) in the ledger is never queued again.
     orchestrator 13.2M against 9.7M, since it coordinates about 30 subagents per batch instead of about 20. A batch used
     37.0M against 39.3M, within the spread (24.9–54.9M). About half of the orchestrator's tokens are its startup reading
     (context 23k at the first call, 62k by the tenth).
-- **Cache folder**: `~/.cache/llm-wiki/<wiki>/<batch>/`, where `<wiki>` is this folder's name (on Windows,
-  `%LOCALAPPDATA%\llm-wiki\…`), outside the wiki and the raw root. Subagents write full reports to `<cache>/reports/`
-  and return one line. Delete the folder when the batch is complete and committed.
+- **Cache folder**: `~/.cache/llm-wiki/<wiki>/<batch>/`, where `<wiki>` is this folder's name, outside the wiki
+  and the raw root. Subagents write full reports to `<cache>/reports/` and return one line. Delete the folder when the
+  batch is complete and committed.
 - **Without subagents**, run the same phases in one session, in order: read and write every source page first, one
   document at a time, saving each integration brief to the cache folder; then integrate one page set at a time; then
   write the project and topic synthesis, index and log.
@@ -219,6 +226,9 @@ page folders only, never the raw root or the bookkeeping files. Without it, use 
   qmd context add qmd://NAME "<one sentence on what this wiki covers>"
   qmd embed
   ```
+
+  The shell commands in this section are for a POSIX shell: on Windows, run them in Git Bash, except `ln -s`, which
+  copies the folder there. Make that link in PowerShell, with `New-Item -ItemType Junction -Path .qmd -Target <full path>`.
 
 - **Before each query session**: `python3 -I tools/search.py --index-age`, and if it reports the index stale, `qmd
   update && qmd embed`. **Now and then**, for example weekly: `qmd cleanup`, which
@@ -254,6 +264,9 @@ No network access is needed, except for qmd's first model download.
   writable_roots = ["<git directory, if outside this folder>", "<skill folder, resolved>", "<home>/.cache/llm-wiki"]
   ```
 
+  On Windows, write these paths with forward slashes or in single quotes: in double quotes, TOML takes a backslash for
+  an escape.
+
   LibreOffice is tried first, so a sandbox that refuses Word or PowerPoint automation needs nothing extra when
   LibreOffice is installed.
 - **OpenCode, Hermes, OpenClaw and others**: allow `python3 -I tools/*`, `git`, the converters and poppler in their
@@ -261,8 +274,9 @@ No network access is needed, except for qmd's first model download.
   `$PROJECT_LLM_WIKI_SKILL`, else `~/.claude/skills/llm-wiki-main`; link the agent's own skills folder (for Codex and
   OpenCode `~/.agents/skills/llm-wiki-main`, older Codex `~/.codex/skills/`) to the same copy.
 - **Windows**: the tools run natively (Python 3.9+ from python.org or `winget install Python.Python.3.12`). Use
-  forward slashes in `files:`; `docs.py` converts. Symbolic links need Developer Mode, so set
-  `PROJECT_LLM_WIKI_SKILL` to the skill folder instead of linking it.
+  forward slashes in `files:`; `docs.py` converts. Link the skill folder with a junction
+  (`New-Item -ItemType Junction` in PowerShell), which needs no Developer Mode as a symbolic link does, or set
+  `PROJECT_LLM_WIKI_SKILL` to it.
 - **Linux and WSL**: LibreOffice is the converter (Office automation needs Windows or macOS).
 
 ## Revision history (git)
@@ -415,6 +429,6 @@ kept as a historical record is marked `frozen: true` and is exempt.
 ### Tool maintenance (AGENTS.md §12)
 
 Tools are maintained in the installed skill (`{{SKILL_DIR}}`), so one copy stays the source and fixes reach every wiki
-made from it: edit there, run its tests, commit there if it is a git clone, then run `python3
-{{SKILL_DIR}}/scripts/init_wiki.py --upgrade-tools .` here. `wikilint.py` warns (`tools`) while `tools/` differs from
-the skill or the skill is missing.
+made from it: edit there, run its tests, commit there if it is a git clone, then run
+`python3 "{{SKILL_DIR}}/scripts/init_wiki.py" --upgrade-tools .` here. `wikilint.py` warns (`tools`) while `tools/`
+differs from the skill or the skill is missing.

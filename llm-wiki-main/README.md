@@ -17,7 +17,7 @@ The two skills keep separate copies of the generic tools (`wikimeta.py`, `review
 `split.py`, `relink.py`, `wikilint.py`). A fix to one of them in either skill should be considered for the other:
 `diff -r ../llm-wiki-zotero/assets/wiki-template/tools assets/wiki-template/tools` shows what differs. Expected
 differences: `zot.py` vs `docs.py`, the identity and fingerprint code, the page types (`projects/`), reuse blocks,
-claim status, the cross-platform locks and UTF-8 file handling (not yet in llm-wiki-zotero).
+and claim status.
 
 ## The skill is the home of the tools
 
@@ -29,17 +29,28 @@ differ from the installed skill (`~/.claude/skills/llm-wiki-main`, a symlink to 
 Policy (schema) changes start in a wiki, where a real ingest or audit shows the need; port them to
 `assets/wiki-template/AGENTS.md` by hand, keeping the placeholders.
 
-Smoke test from the installed path:
-`python3 ~/.claude/skills/llm-wiki-main/scripts/init_wiki.py "$TMPDIR/w" --audience "test" --raw-root "$TMPDIR"
---git none` must report tool tests OK and strict lint OK; then delete it. Package with
-`python3 ../package.py llm-wiki-main`.
+Smoke test from the installed path, in a POSIX shell or in Windows PowerShell:
+
+```sh
+t=$(mktemp -d) && mkdir "$t/docs" &&
+python3 ~/.claude/skills/llm-wiki-main/scripts/init_wiki.py "$t/w" --audience "test" --raw-root "$t/docs" --git none
+```
+
+```powershell
+$t = Join-Path $env:TEMP ([guid]::NewGuid()); mkdir "$t/docs"
+python "$HOME/.claude/skills/llm-wiki-main/scripts/init_wiki.py" "$t/w" --audience "test" --raw-root "$t/docs" --git none
+```
+
+It must report tool tests OK and strict lint OK; then delete the folder `$t`. After a
+change to `init_wiki.py`, also run `python3 -I scripts/test_init_wiki.py`. Package with `python3 ../package.py llm-wiki-main`.
 
 ## Platforms
 
-Developed and tested on macOS (Word, PowerPoint and LibreOffice conversion all exercised). The Windows paths
-(PowerShell COM automation of Word and PowerPoint, `msvcrt` locks, `C:\Program Files\LibreOffice`) and Linux
-(LibreOffice only) are written to the same interfaces but were **not yet run on those systems**; the first Windows or
-Linux user should run the test suite and one `docs.py render` of a .docx and a .pptx and report back.
+Developed and tested on macOS (Word, PowerPoint and LibreOffice conversion all exercised). On Windows 11 the test
+suites, the setup, and the upgrade were run in 2026-12, from Git Bash and PowerShell 5.1. The Windows conversion of
+Office files (PowerShell COM automation of Word and PowerPoint, `C:\Program Files\LibreOffice`) and Linux (LibreOffice
+only) are written to the same interfaces but were **not yet run**: the first user of either should run one
+`docs.py render` of a .docx and a .pptx, on Linux the test suites too, and report back.
 
 ## Evaluations
 

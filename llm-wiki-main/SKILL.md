@@ -27,7 +27,8 @@ This skill does two things:
 
 Check, and fix with the user, what setup depends on:
 
-- **Python 3.9+** (`python3`, or `py -3` on Windows).
+- **Python 3.9+** (`python3`, or `py -3` on Windows). On Windows, `python -m pip install tzdata` lets
+  `continue_ingestion.py` read a usage limit's reset time in another time zone than the computer's.
 - **Viewing pages.** The reading rule is to look at pages as laid out, not only extracted text. `docs.py render`
   turns pages into PNG files with poppler (`pdftoppm`, `pdfinfo`), and the agent views them as images. Word,
   PowerPoint and Excel files are first converted to PDF by **LibreOffice** when installed (any system, the only option
@@ -36,9 +37,10 @@ Check, and fix with the user, what setup depends on:
   text. After setup, `python3 -I tools/docs.py status` in the wiki lists what was found. Without a converter, a Word
   or PowerPoint file can still be read as text plus its embedded images (`read_mode: source`).
 - **This skill is installed**, not run from a temporary copy: at `~/.claude/skills/llm-wiki-main` (a symlink to a
-  clone works), or in any folder named by `PROJECT_LLM_WIKI_SKILL` (set it in the shell profile; on Windows, where
-  links need Developer Mode, use the variable). For Codex and OpenCode link `~/.agents/skills/llm-wiki-main` (older Codex: `~/.codex/skills/`) to the same folder.
-  `init_wiki.py` refuses to run from anywhere else.
+  clone works; on Windows a junction, `New-Item -ItemType Junction`, which needs no Developer Mode), or in any folder
+  named by `PROJECT_LLM_WIKI_SKILL` (set it in the shell profile). For Codex and OpenCode link
+  `~/.agents/skills/llm-wiki-main` (older Codex: `~/.codex/skills/`) to the same folder. `init_wiki.py` refuses to run
+  from anywhere else and prints the install command.
 - **The agent may do what the wiki needs**: read the raw root, write in the wiki folder, the temp directory, the batch
   cache `~/.cache/llm-wiki`, the git directory and this skill's folder, and run `python3`, `git`, poppler, pandoc and a
   converter. The new wiki's `tools/README.md` ("Running under other coding agents and systems") gives the settings for
@@ -98,7 +100,9 @@ repository. Then `python3 scripts/init_wiki.py --upgrade-tools DEST` replaces on
 tests and the linter there (errors only), appends a `fix` entry to `log.md` and commits the tools and the log. It never
 touches pages, `AGENTS.md` or `tools/README.md`, but prints the template's README rows for the tools that changed:
 show those to the user. Before upgrading, run `git status`: uncommitted changes of unknown authorship are the user's
-to resolve first.
+to resolve first. The upgrade overwrites unstaged edits to the tools, and stops if a tool has staged ones, or if the
+wiki has a `.git` that git cannot use (as on another computer, where a separate git directory's pointer leads
+nowhere): upgrade there from the computer that has the git directory.
 
 ## What not to do
 
