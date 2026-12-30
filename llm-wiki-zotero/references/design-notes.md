@@ -228,7 +228,6 @@ approximate.
 ## 8. Known limits
 
 - One user library only; group libraries need `zot.py` extended to `/api/groups/<id>`.
-- File locks use `fcntl` (macOS, Linux) or `msvcrt` (Windows). `continue_ingestion.py` and `prune_sessions.py` do not run
-  on native Windows. Do not run the tools on one wiki from two machines at once.
+- File locks use `fcntl` (macOS, Linux) or `msvcrt` (Windows). Do not run the tools on one wiki from two machines at once.
 - Wikis in a cloud-synced folder need the git directory outside it (`--git separate:PATH`).
 - Figure-level reading coverage (which figure supported which claim) is recorded only in prose reading histories.

@@ -2,11 +2,11 @@
 
 Identical copies live in the llm-wiki-zotero, llm-wiki-main and llm-wiki-zotero-chatgpt skills: change all three.
 """
-import contextlib, io, json, os, sqlite3, sys, tempfile, time, unittest
+import contextlib, io, json, os, shutil, sqlite3, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import prune_sessions as ps
+import continue_ingestion, prune_sessions as ps
 
 OLD = time.time() - 3 * 86400
 
@@ -15,13 +15,17 @@ class Prune(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
-        self.wiki, self.other = t / "wiki", t / "elsewhere"
+        self.wiki, self.other = t / "wiki", t / "wiki-other"
         self.wiki.mkdir()
         self.other.mkdir()
         self.codex, self.claude = t / "codex", t / "claude"
         self.log = t / "deleted.txt"
         fake = t / "codex-bin"
-        fake.write_text(f"#!/bin/sh\necho \"$3\" >> '{self.log}'\n")
+        if os.name == "nt":
+            fake = t / "codex-bin.cmd"
+            fake.write_text(f'@echo %3>>"{self.log}"\n')
+        else:
+            fake.write_text(f"#!/bin/sh\necho \"$3\" >> '{self.log}'\n")
         fake.chmod(0o755)
         self.env = {"CODEX_HOME": str(self.codex), "CLAUDE_CONFIG_DIR": str(self.claude), "CODEX_BIN": str(fake)}
         self.saved = {k: os.environ.get(k) for k in self.env}
@@ -163,6 +167,67 @@ class Prune(unittest.TestCase):
             self.assertFalse((self.claude / "file-history" / sid).exists())
         for sid in ("c-open", "c-ask", "c-new"):
             self.assertTrue((proj / f"{sid}.jsonl").exists())
+
+    @unittest.skipUnless(os.name == "nt", "os.kill(pid, 0) is safe elsewhere")
+    def test_windows_sends_no_signal(self):
+        real = ps.os.kill
+        ps.os.kill = lambda *a: self.fail("signal 0 is Ctrl+C on Windows")
+        try:
+            self.assertTrue(ps.process_alive(os.getpid()))
+            self.assertFalse(ps.process_alive(99999999))
+        finally:
+            ps.os.kill = real
+
+    def test_codex_is_found_as_the_loop_finds_it(self):
+        exe = "codex.exe" if os.name == "nt" else "codex"
+        home = Path(self.tmp.name, "home")
+        program = home / ".vscode/extensions/openai.chatgpt-26.1-x64/bin/some-x86_64" / exe
+        program.parent.mkdir(parents=True)
+        program.write_text("x")
+        program.chmod(0o755)
+        env = {"CODEX_BIN": "", "PATH": "", "HOME": str(home), "USERPROFILE": str(home), "LOCALAPPDATA": str(home)}
+        old = {k: os.environ.get(k) for k in env}
+        ran, run, app = [], ps.subprocess.run, continue_ingestion.CODEX_APP
+        ps.subprocess.run = lambda cmd, **k: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        continue_ingestion.CODEX_APP = str(home / "no-app")
+        os.environ.update(env)
+        try:
+            self.assertEqual(ps.codex_delete(ps.Session("codex", "loop", "x", "", 0, 1, [], ["x"])), 0)
+        finally:
+            ps.subprocess.run, continue_ingestion.CODEX_APP = run, app
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.assertEqual(ran, [[str(program), "delete", "--force", "x"]])
+
+    @unittest.skipUnless(os.name == "nt", "a path form of Windows")
+    def test_codex_folder_with_windows_prefix(self):
+        _, before = self.run_prune("--agent", "codex")
+        db = sqlite3.connect(self.codex / "state_5.sqlite")
+        db.execute("update threads set cwd = '\\\\?\\' || cwd where cwd like '_:%'")
+        db.commit()
+        changed = db.execute("select count(*) from threads where cwd like '\\\\?\\%'").fetchone()[0]
+        db.close()
+        self.assertGreater(changed, 0)
+        self.assertEqual(self.run_prune("--agent", "codex")[1], before)       # the same sessions, and no other folder's
+        self.assertEqual(ps.real_folder("\\\\?\\UNC\\server\\share\\wiki"), "\\\\server\\share\\wiki")
+
+    def test_utf8_through_a_pipe(self):
+        """Titles outside the ANSI code page are read and printed, as an agent runs the script."""
+        t = self.claude / "projects" / "-wiki" / "c-loop.jsonl"
+        with open(t, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "custom-title", "customTitle": "\u7535\u89e3 \u2192 \u03b1"}, ensure_ascii=False) + "\n")
+        os.utime(t, (OLD, OLD))
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        p = subprocess.run([sys.executable, "-I", ps.__file__, str(self.wiki), "-vv"], env=env, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("name: \u7535\u89e3 \u2192 \u03b1", p.stdout.decode("utf-8"))
+
+    @unittest.skipUnless(os.name == "nt", "paths ignore case on Windows")
+    def test_windows_folder_in_another_case(self):
+        shutil.rmtree(self.wiki)                                     # a moved wiki: only the spelling is left to compare
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ps.main([str(self.wiki).swapcase()])
+        self.assertIn("Total: 5 loop and orphan sessions", out.getvalue())
 
     def test_agent_filter(self):
         _, out = self.run_prune("--agent", "claude", "-v")

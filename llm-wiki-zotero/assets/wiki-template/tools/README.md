@@ -145,8 +145,10 @@ Lint checks the line format, outcome, basis length and links.
   batch folder under `~/.cache/llm-wiki/<wiki>/`, nothing is pending: ask what to ingest.
   To run phases back to back without anyone at the keyboard, run `python3
   ~/.claude/skills/llm-wiki-zotero/scripts/continue_ingestion.py <wiki> --agent codex|claude` in a terminal (not from an
-  agent session; this script and `prune_sessions.py` need macOS, Linux or WSL). It starts a fresh headless session per phase with that prompt and goes on while each phase commits.
+  agent session). It starts a fresh headless session per phase with that prompt and goes on while each phase commits.
   After a usage limit it waits for the reset (stopping if that is more than 6 hours away) and resumes the same session.
+  Keep the terminal open and the computer awake. On Windows, start a Codex loop from a
+  terminal on the desktop, not over SSH, and see the notes on paths and quotes at the top of the script.
   It stops on anything else: no commit, uncommitted changes, an error, `--max-phases`, or `--stop`, which ends it after
   the current phase.
   Codex and Claude Code keep every loop session and its subagents. `python3 .../scripts/prune_sessions.py <wiki>`

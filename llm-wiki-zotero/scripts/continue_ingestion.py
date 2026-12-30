@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run "Continue ingestion" sessions back to back, one batch phase per session, without a person at the keyboard.
+r"""Run "Continue ingestion" sessions back to back, one batch phase per session, without a person at the keyboard.
 
   python3 continue_ingestion.py WIKI --agent codex|claude [--max-phases N] [--max-wait-hours H] [--after-phase CMD]
   python3 continue_ingestion.py WIKI --agent codex --start "Ingest the Zotero collection Mathematics"
@@ -36,8 +36,29 @@ committed" after it. It takes the agent from the same log line, so --agent may b
 
 The loop also stops when a phase leaves uncommitted changes (the schema asks the user before committing someone else's
 work), when the agent exits with an error, after --max-phases commits, or when `--stop` was run. A lock file in the
-worktree's own git directory keeps two loops from running in one wiki at once. Wikis that are worktrees of one
-repository can each run a loop. The lock does not see interactive sessions: do not work in a wiki while its loop runs.
+worktree's own git directory, which the system unlocks when the loop ends, keeps two loops from running in one wiki at
+once. Wikis that are worktrees of one repository can each run a loop. The lock does not see interactive sessions: do not
+work in a wiki while its loop runs. If the loop itself was killed, its agent may still be working: check that it has
+ended before --continue.
+
+Run the loop in a terminal that stays open, not from an agent session, which can end it, and keep the computer awake.
+
+It looks for claude and codex in the same order on macOS, Linux and Windows: $CLAUDE_BIN or $CODEX_BIN, the PATH, the
+folders the installer and the desktop app use, and the newest VS Code extension. Shell aliases and functions are not
+seen. The folders are
+  - claude: ~/.local/bin
+  - codex on macOS and Linux: ~/.local/bin, then on macOS the ChatGPT app
+  - codex on Windows: Programs\OpenAI\Codex\bin, then OpenAI\Codex\bin\<hash>, both in %LOCALAPPDATA%
+On Windows a .cmd wrapper on the PATH, such as npm's, is used only if no .exe is found anywhere, because cmd.exe can
+garble a prompt. To choose a program yourself, set the variable. loop.log names the program of each run.
+
+Windows: start a loop with --agent codex from a terminal on the desktop. Codex's sandbox failed to start any program in
+an SSH session (exit code 0xC0000142 or similar), while Claude Code ran there. Windows PowerShell 5.1 does not expand ~
+in the script's path and drops plain quotes inside an argument, so write as follows (without the backslashes in
+PowerShell 7.3 or later)
+  python "$HOME/.claude/skills/llm-wiki-zotero/scripts/continue_ingestion.py" WIKI --agent claude --start 'Ingest \"A B\"'
+Selecting text in a classic console window pauses its output and can stall the loop until a key is pressed. --after-phase
+commands run in cmd.exe.
 
 The loop raises its open-file limit (a macOS terminal starts at 256) before starting the agent, which inherits it.
 
@@ -71,8 +92,17 @@ Raw output of every run goes to ~/.cache/llm-wiki/continue-ingestion/<wiki folde
 names each run's session as soon as it starts. After Ctrl-C the loop logs the session to pass to --resume.
 Identical copies live in the llm-wiki-zotero, llm-wiki-main and llm-wiki-zotero-chatgpt skills: change all three.
 """
-import argparse, base64, datetime as dt, json, os, re, shutil, subprocess, sys, time, uuid
+import argparse, base64, datetime as dt, json, os, platform, queue, re, shlex, shutil, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
+
+try:  # the loop's lock: fcntl on macOS and Linux, msvcrt on Windows
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
+
+UTF8 = dict(encoding="utf-8", errors="replace")   # agents and git write UTF-8; Windows would read the ANSI code page
+NO_WINDOW = dict(creationflags=subprocess.CREATE_NO_WINDOW) if os.name == "nt" else {}   # out of a held Ctrl-C's reach
 
 PROMPT = "Continue ingestion"
 CODEX_APP = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
@@ -85,7 +115,7 @@ COMMIT_LINE = re.compile(r"^\S+ phase committed: ")
 
 
 def git(wiki, *args):
-    return subprocess.run(["git", "-C", str(wiki), *args], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(["git", "-C", str(wiki), *args], capture_output=True, check=True, **UTF8, **NO_WINDOW).stdout.strip()
 
 
 def git_path(wiki, flag):
@@ -157,7 +187,7 @@ def codex_limit(since, sessions=Path.home() / ".codex/sessions", threshold=99.0)
         for f in day.glob("rollout-*.jsonl"):
             if f.stat().st_mtime < since:
                 continue
-            with open(f, errors="replace") as fh:
+            with open(f, **UTF8) as fh:
                 for line in fh:
                     if '"rate_limits"' not in line:
                         continue
@@ -182,8 +212,78 @@ def codex_limit(since, sessions=Path.home() / ".codex/sessions", threshold=99.0)
 
 # ---- agents ---------------------------------------------------------------------------------------------------
 
+def resolve(name):
+    """The absolute path of a program given by name or path, or None: the agent starts in the wiki, not in this folder."""
+    found = name and shutil.which(name)
+    return os.path.abspath(found) if found else None
+
+
+def find_program(name, places, bundled):
+    """An agent's program, looked for in the same order for every agent and system: $NAME_BIN, the PATH, the folders its
+    installer and desktop app use, and its VS Code extension. A NAME_BIN that is wrong is not replaced by another copy. On
+    Windows a .cmd wrapper on the PATH comes last: see check_program."""
+    variable = name.upper() + "_BIN"
+    if os.environ.get(variable):
+        found = resolve(os.environ[variable])
+        if not found:
+            sys.exit(f"{variable} is set to {os.environ[variable]!r}, which is not an executable program: correct it, "
+                     f"or unset it to look for {name} in the usual places")
+    else:
+        found = next(filter(None, (resolve(str(p)) for p in [program_file(name), *places, *bundled, name])), None)
+    return found or sys.exit(f"{name} not found on the PATH, in the folders its installer and desktop app use, or in a VS Code "
+                             f"extension: install it, or set {variable} to the program")
+
+
+def program_file(name):
+    return name + ".exe" if os.name == "nt" else name
+
+
+def extension_copies(pattern):
+    """Programs two folders below a VS Code extension's own (~/.vscode-server too), newest version first. Of one version's
+    builds, the one for this system and processor comes first."""
+    system = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    processor = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+    return sorted(Path.home().glob(f".vscode*/extensions/{pattern}"), reverse=True,
+                  key=lambda p: ([int(n) for n in re.findall(r"\d+", p.parents[2].name)],
+                                 system in p.parent.name, processor in p.parent.name))
+
+
+def folder_time(program):
+    try:
+        return program.parent.stat().st_mtime
+    except OSError:                          # an update removed it a moment ago
+        return 0
+
+
 def codex_bin():
-    return os.environ.get("CODEX_BIN") or shutil.which("codex") or CODEX_APP
+    if os.name == "nt":
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+        # The ChatGPT app cannot run the copy in its own package, so it puts one in a folder named by a hash, which changes
+        # with each update. A folder whose name starts with a dot is a copy it did not finish.
+        copies = [p for p in local.glob("OpenAI/Codex/bin/*/codex.exe") if not p.parent.name.startswith(".")]
+        places = [local / "Programs/OpenAI/Codex/bin/codex.exe", *sorted(copies, key=folder_time, reverse=True)]
+    else:
+        places = [Path.home() / ".local/bin/codex", CODEX_APP]
+    return find_program("codex", places, extension_copies(f"openai.chatgpt-*/bin/*/{program_file('codex')}"))
+
+
+def claude_bin():
+    exe = program_file("claude")
+    return find_program("claude", [Path.home() / ".local/bin" / exe],
+                        extension_copies(f"anthropic.claude-code-*/resources/native-binary/{exe}"))
+
+
+def check_program(agent, texts):
+    """Stop before the loop starts if the agent's program is missing, or is a .cmd or .bat file that would garble one of the
+    texts it gets: cmd.exe reads the command line again, and can cut a text off or run a part of it. Python quotes only a
+    text with a space or tab, and quotes protect the characters & | < > ^."""
+    if agent == "custom":
+        custom_command()
+        return
+    program = codex_bin() if agent == "codex" else claude_bin()
+    if program.lower().endswith((".cmd", ".bat")) and any(re.search(r'["%\r\n]|^[^ \t]*[&|<>^][^ \t]*$', t) for t in texts):
+        sys.exit(f"{program} runs in cmd.exe, which would garble this prompt or wiki path: avoid quotes, percent signs, line breaks and &, "
+                 f"or set {agent.upper()}_BIN to the .exe program")
 
 
 def command(agent, wiki, session, prompt, max_subagents=None):
@@ -194,9 +294,22 @@ def command(agent, wiki, session, prompt, max_subagents=None):
                     "-c", 'sandbox_mode="workspace-write"', *cap, session, prompt]
         return [codex_bin(), "exec", "--json", "--cd", str(wiki), "--approve-for-me", *cap, prompt]
     if agent == "claude":
-        cmd = [os.environ.get("CLAUDE_BIN") or "claude", "-p", prompt, "--output-format", "json", "--permission-mode", "auto"]
+        cmd = [claude_bin(), "-p", prompt, "--output-format", "json", "--permission-mode", "auto"]
         return cmd + (["--resume", session] if session else [])
-    return os.environ["CONTINUE_INGESTION_CMD"].split() + [prompt]   # agent "custom": tests and other agents
+    return custom_command() + [prompt]
+
+
+def custom_command():
+    """The program and arguments of agent "custom" (tests and other agents) in $CONTINUE_INGESTION_CMD, split by the
+    quoting rules of a POSIX shell: quote a path with spaces, apostrophes or backslashes. On Windows a backslash is kept
+    as it is, for paths such as C:\\Tools\\agent.exe."""
+    custom = os.environ.get("CONTINUE_INGESTION_CMD", "")
+    try:
+        cmd = shlex.split(custom.replace("\\", "\\\\") if os.name == "nt" else custom)
+    except ValueError as e:
+        sys.exit(f"cannot read CONTINUE_INGESTION_CMD {custom!r} ({e}): it is split like a shell command, so quote a path "
+                 "with an apostrophe or a backslash in it")
+    return cmd or sys.exit("set CONTINUE_INGESTION_CMD to the program of agent custom")
 
 
 def session_env(agent, max_subagents=None, wait_in_session=False, refresh_search=False):
@@ -215,7 +328,7 @@ def session_env(agent, max_subagents=None, wait_in_session=False, refresh_search
 
 def short_home(path):
     home = str(Path.home())
-    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+    return "~" + path[len(home):].replace(os.sep, "/") if path == home or path.startswith((home + "/", home + os.sep)) else path
 
 
 def agent_account(agent, env=None):
@@ -230,7 +343,7 @@ def agent_account(agent, env=None):
         home = env.get("CODEX_HOME") or str(Path.home() / ".codex")
         where = f" ({short_home(home)})" if env.get("CODEX_HOME") else ""
         try:
-            auth = json.loads((Path(home) / "auth.json").read_text())
+            auth = json.loads((Path(home) / "auth.json").read_text(**UTF8))
         except (OSError, ValueError):
             return "unknown" + where
         if (auth.get("auth_mode") or "").lower() == "apikey" or (auth.get("OPENAI_API_KEY") and not auth.get("tokens")):
@@ -249,7 +362,7 @@ def parse_output(agent, out):
     """(session id, final message, error text) from an agent's stdout."""
     session, final, errors = None, "", []
     if agent == "codex":
-        for line in out.splitlines():
+        for line in out.split("\n"):      # not splitlines(), which also splits at characters that JSON may contain
             try:
                 e = json.loads(line)
             except ValueError:
@@ -264,7 +377,7 @@ def parse_output(agent, out):
                 errors.append(err.get("message", "") if isinstance(err, dict) else str(err))
     elif agent == "claude":
         try:
-            d = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+            d = json.loads(out.strip().split("\n")[-1]) if out.strip() else {}
         except ValueError:
             d = {}
         session, final = d.get("session_id"), d.get("result") or ""
@@ -283,7 +396,7 @@ def last_incomplete(log_file):
     """
     found, agent = None, None
     try:
-        lines = Path(log_file).read_text(errors="replace").splitlines()
+        lines = Path(log_file).read_text(**UTF8).splitlines()
     except FileNotFoundError:
         return None
     for line in lines:
@@ -303,7 +416,7 @@ def last_account(log_file, session):
     """The account label of the last run of `session` in loop.log, or None (also for logs without accounts)."""
     account, found = None, None
     try:
-        lines = Path(log_file).read_text(errors="replace").splitlines()
+        lines = Path(log_file).read_text(**UTF8).splitlines()
     except FileNotFoundError:
         return None
     for line in lines:
@@ -320,18 +433,28 @@ def last_account(log_file, session):
 # ---- loop -----------------------------------------------------------------------------------------------------
 
 def acquire_lock(path):
+    """Lock `path` and return its open file: the lock lasts until that file is closed, or this process ends in any way,
+    so a killed loop leaves no stale lock. The file holds the loop's process id while it runs, for the message a second
+    loop gives."""
+    fh = open(path, "a+", encoding="utf-8")
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        try:
-            pid = int(path.read_text().strip())
-            os.kill(pid, 0)
-            sys.exit(f"another loop (pid {pid}) holds {path}")
-        except (ValueError, ProcessLookupError):
-            path.unlink()          # stale lock of a loop that died
-            return acquire_lock(path)
-    os.write(fd, str(os.getpid()).encode())
-    os.close(fd)
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:                      # a byte far past the text, which would otherwise be unreadable while locked
+            fh.seek(1 << 30)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except (BlockingIOError, PermissionError):
+        fh.seek(0)
+        pid = fh.read(20).strip()
+        fh.close()
+        sys.exit(f"another loop (pid {pid or 'unknown'}) holds {path}")
+    except OSError as e:           # a filesystem that refuses locks, such as some network or FUSE mounts
+        fh.close()
+        sys.exit(f"cannot lock {path}: {e}")
+    fh.truncate(0)
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
 
 
 def raise_open_file_limit():
@@ -358,6 +481,51 @@ def raise_open_file_limit():
     return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
 
 
+def read_lines(stream):
+    """The lines of an agent's output as they come, read in a thread: on Windows, Ctrl-C cannot interrupt a pipe read."""
+    lines = queue.Queue()
+
+    def pump():
+        try:
+            for line in stream:
+                lines.put(line)
+        finally:
+            lines.put(None)
+    threading.Thread(target=pump, daemon=True).start()
+    while True:
+        try:
+            line = lines.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        if line is None:
+            return
+        yield line
+
+
+def end_agent(proc):
+    """End an agent that still runs when the loop stops early. After Ctrl-C, which a terminal sends to the agent too, it
+    has 10 s to finish. A second Ctrl-C ends it at once."""
+    def finished(seconds):
+        end = time.monotonic() + seconds
+        while proc.poll() is None and time.monotonic() < end:
+            time.sleep(0.2)                    # not proc.wait(), which Ctrl-C cannot interrupt on Windows
+        return proc.poll() is not None
+    try:
+        if finished(10):
+            return
+        if os.name != "nt":
+            proc.terminate()
+            if finished(5):
+                return
+    except KeyboardInterrupt:
+        pass
+    signal.signal(signal.SIGINT, signal.SIG_IGN)    # a held Ctrl-C must not stop what follows
+    if os.name == "nt":                        # with the commands it started
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, **NO_WINDOW)
+    proc.kill()
+    proc.wait()
+
+
 def sleep_until(epoch, stop_file):
     while time.time() < epoch:
         if stop_file.exists():
@@ -367,6 +535,16 @@ def sleep_until(epoch, stop_file):
 
 
 def main(argv=None):
+    ctrl_c = signal.getsignal(signal.SIGINT)
+    try:
+        return run_loop(argv)
+    finally:                                   # run_loop ignores Ctrl-C while it stops
+        signal.signal(signal.SIGINT, ctrl_c or signal.SIG_DFL)
+
+
+def run_loop(argv=None):
+    if os.name == "nt" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("wiki", type=Path)
     ap.add_argument("--agent", choices=["codex", "claude", "custom"],
@@ -407,8 +585,6 @@ def main(argv=None):
         stop_file.write_text(dt.datetime.now().isoformat())
         print(f"stop requested: {stop_file}")
         return 0
-    if stop_file.exists():
-        stop_file.unlink()
     if a.resume_last:
         found = last_incomplete(log_dir / "loop.log")
         if not found:
@@ -421,22 +597,25 @@ def main(argv=None):
     a.agent = a.agent or "codex"
     if git(wiki, "status", "--porcelain") and not a.resume:
         sys.exit("the wiki has uncommitted changes: commit or resolve them first (AGENTS.md, pre-existing changes)")
-    lock = lock_path(wiki)
-    acquire_lock(lock)
+    check_program(a.agent, [str(wiki), a.start or a.prompt, a.prompt])
+    if os.environ.get("CLAUDECODE"):
+        print("warning: started inside a Claude Code session, which may end this loop with it: better use a terminal", flush=True)
+    lock = acquire_lock(lock_path(wiki))
+    stop_file.unlink(missing_ok=True)          # an old request; only now, because it may be meant for a loop that runs
     nofile = raise_open_file_limit()
     log_dir.mkdir(parents=True, exist_ok=True)
 
     def log(msg):
         line = f"{dt.datetime.now().isoformat(timespec='seconds')} {msg}"
         print(line, flush=True)
-        with open(log_dir / "loop.log", "a") as fh:
+        with open(log_dir / "loop.log", "a", **UTF8) as fh:
             fh.write(line + "\n")
 
     phases = waits = runs = 0
     start_prompt = a.start
     session = last_session = a.resume
     reason = ""
-    current = None
+    current = proc = None
     try:
         while phases < a.max_phases:
             if stop_file.exists():
@@ -458,17 +637,18 @@ def main(argv=None):
                 + (", waits in session" if a.wait_in_session else "")
                 + (", refreshes search index)" if a.refresh_search_index else ")")
                 + (f", prompt {prompt!r}" if prompt != a.prompt else ""))
+            log(f"program {cmd[0]}")
             if current:
                 log(f"session {current}")
             if before_account and before_account != account:
                 log(f"account changed for session {session}: {before_account} -> {account}")
             out_path = log_dir / f"{dt.datetime.now():%Y%m%d-%H%M%S}-run{runs}.out"
-            with open(out_path, "w") as fh:
+            with open(out_path, "w", **UTF8) as fh:
                 proc = subprocess.Popen(cmd, cwd=wiki, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, text=True, errors="replace",
+                                        stderr=subprocess.STDOUT, **UTF8,
                                         env=session_env(a.agent, a.max_subagents, a.wait_in_session,
                                                         a.refresh_search_index))
-                for line in proc.stdout:
+                for line in read_lines(proc.stdout):
                     fh.write(line)
                     fh.flush()
                     if current is None and '"thread.started"' in line:
@@ -476,7 +656,7 @@ def main(argv=None):
                         if current:
                             log(f"session {current}")
                 proc.wait()
-            out = out_path.read_text(errors="replace")
+            out = out_path.read_text(**UTF8)
             sid, final, error = parse_output(a.agent, out)
             session_used, session = session, None
             last_session = sid or session_used or last_session
@@ -537,8 +717,14 @@ def main(argv=None):
     except KeyboardInterrupt:
         reason = "interrupted (Ctrl-C)"
         last_session = current or last_session
+    except (SystemExit, OSError) as e:         # the agent's program is gone or does not start, for example during an update
+        reason = str(e)
+        last_session = current or last_session
     finally:
-        lock.unlink(missing_ok=True)
+        if proc and proc.poll() is None:
+            end_agent(proc)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)       # the rest is quick, and says how to continue
+        lock.close()
     if last_session and a.agent != "custom" and git(wiki, "status", "--porcelain"):
         reason += f". Uncommitted work belongs to session {last_session}: continue with --continue or --resume {last_session}"
     log(f"stopped: {reason}")

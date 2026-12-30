@@ -28,7 +28,8 @@ Codex: the session, its subagents and its auto-review threads are deleted with `
 Subagent and auto-review threads whose session is already gone (deleted before this script followed them, or by other
 means; 1,658 such auto-review threads had piled up by December 2026) are selected too, as "orphan", by the same
 folder and age rules and without --interactive or --headless.
-The script reads ~/.codex/state_5.sqlite (or $CODEX_HOME) and the first line of each auto-review rollout.
+The script reads ~/.codex/state_5.sqlite (or $CODEX_HOME) and the first line of each auto-review rollout. It finds the
+codex program as continue_ingestion.py does, which must be in the same folder as this script.
 
 Claude Code has no command to delete one session (`claude purge` deletes a whole project). The script deletes the
 session's files under ~/.claude (or $CLAUDE_CONFIG_DIR): projects/<project>/<session>.jsonl, the projects/<project>/
@@ -47,13 +48,23 @@ import sys
 import time
 from pathlib import Path
 
-CODEX_APP = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # python -I leaves it out
+from continue_ingestion import codex_bin
+
 PROMPTS = ("Continue ingestion", "Ingest ")
 CODEX_HEADLESS = ("exec", "mcp")
 
 
 def is_loop_prompt(msg):
     return (msg or "").strip().startswith(PROMPTS)
+
+
+def real_folder(path):
+    r"""The real path of a folder, without the \\?\ that Codex puts before it on Windows."""
+    path = os.path.realpath(path)
+    if os.name == "nt" and path.startswith("\\\\?\\"):
+        path = "\\\\" + path[8:] if path[4:8].upper() == "UNC\\" else path[4:]
+    return path
 
 
 def files_under(paths):
@@ -88,11 +99,11 @@ def open_rollout(path, mode="rb"):
     p = Path(path)
     try:
         if p.exists():
-            return open(p, mode) if "b" in mode else open(p, mode, errors="replace")
+            return open(p, mode) if "b" in mode else open(p, mode, encoding="utf-8", errors="replace")
         z = Path(str(p) + ".zst")
         if z.exists():
             from compression import zstd
-            return zstd.open(z, mode) if "b" in mode else zstd.open(z, mode, errors="replace")
+            return zstd.open(z, mode) if "b" in mode else zstd.open(z, mode, encoding="utf-8", errors="replace")
     except (OSError, ImportError):
         pass
     return None
@@ -206,10 +217,10 @@ def codex_sessions(in_wiki, interactive=False, headless=False):
 
 
 def codex_delete(s):
-    codex = os.environ.get("CODEX_BIN") or shutil.which("codex") or CODEX_APP
+    codex = codex_bin()
     failed = 0
     for i in s.delete_ids:
-        r = subprocess.run([codex, "delete", "--force", i], capture_output=True, text=True)
+        r = subprocess.run([codex, "delete", "--force", i], capture_output=True, encoding="utf-8", errors="replace")
         if r.returncode:
             failed += 1
             print(f"failed {i}: {(r.stderr or r.stdout).strip()[:200]}", file=sys.stderr)
@@ -221,7 +232,7 @@ def codex_delete(s):
 def claude_first_prompt(path):
     """(entrypoint, cwd, first prompt) from the head of a transcript; entrypoint is "sdk-cli" for `claude -p`."""
     try:
-        with open(path, errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for n, line in enumerate(f):
                 if n > 200:
                     break
@@ -244,7 +255,7 @@ def claude_prompts(path):
     """(first, last) prompt typed in a Claude Code transcript."""
     first = last = None
     try:
-        with open(path, errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 if '"user"' not in line:
                     continue
@@ -272,7 +283,7 @@ def claude_name(path):
     the last title Claude Code generated ("ai-title", generated=True), else (None, False)."""
     custom = ai = None
     try:
-        with open(path, errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 if '"custom-title"' not in line and '"ai-title"' not in line:
                     continue
@@ -289,18 +300,38 @@ def claude_name(path):
     return (custom, False) if custom else (ai, True) if ai else (None, False)
 
 
+def process_alive(pid):
+    """Whether a process runs. Not os.kill(pid, 0) on Windows: signal 0 is Ctrl+C there, which would interrupt it."""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except PermissionError:
+            pass                   # alive, owned by another user
+        except OSError:
+            return False
+        return True
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ctypes.get_last_error() == 5        # access denied: alive, owned by another user
+    code = ctypes.c_ulong()
+    ok = k.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))
+    k.CloseHandle(ctypes.c_void_p(h))
+    return not ok or code.value == 259             # STILL_ACTIVE
+
+
 def open_claude_sessions(home):
     """Ids of the Claude Code sessions whose process is alive, from the sessions/<pid>.json files it keeps."""
     ids = set()
     for f in (home / "sessions").glob("*.json"):
         try:
-            d = json.loads(f.read_text())
-            os.kill(int(d.get("pid") or f.stem), 0)
-        except PermissionError:
-            pass                   # alive, owned by another user
+            d = json.loads(f.read_text(encoding="utf-8"))
+            alive = process_alive(int(d.get("pid") or f.stem))
         except (OSError, ValueError, TypeError, AttributeError):
             continue
-        if isinstance(d.get("sessionId"), str):
+        if alive and isinstance(d.get("sessionId"), str):
             ids.add(d["sessionId"])
     return ids
 
@@ -345,6 +376,8 @@ def claude_delete(s):
 # ---------- main ----------
 
 def main(argv=None):
+    if os.name == "nt" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("wiki", nargs="+", help="wiki folder whose sessions to prune")
     ap.add_argument("--agent", choices=["codex", "claude", "all"], default="all")
@@ -358,13 +391,13 @@ def main(argv=None):
                     help="list every session, not only the totals; -vv also shows its name and first and last prompt")
     a = ap.parse_args(argv)
 
-    roots = [os.path.realpath(os.path.expanduser(w)) for w in a.wiki]
+    roots = [real_folder(os.path.expanduser(w)) for w in a.wiki]
 
     def in_wiki(cwd):
         if not cwd:
             return False
-        cwd = os.path.realpath(cwd)
-        return any(cwd == r or cwd.startswith(r + os.sep) for r in roots)
+        cwd = os.path.normcase(real_folder(cwd))
+        return any(cwd == r or cwd.startswith(r + os.sep) for r in map(os.path.normcase, roots))
 
     found, open_ = [], 0
     if a.agent in ("codex", "all"):
@@ -377,7 +410,7 @@ def main(argv=None):
 
     groups = {}
     for s in selected:
-        g = groups.setdefault((s.agent, s.kind, os.path.realpath(s.cwd)), [0, 0, 0])
+        g = groups.setdefault((s.agent, s.kind, real_folder(s.cwd)), [0, 0, 0])
         g[0] += 1
         g[1] += s.threads
         g[2] += size_of(s.paths)
@@ -393,7 +426,7 @@ def main(argv=None):
     if a.verbose:
         for s in selected:
             t = time.strftime("%Y-%m-%d %H:%M", time.localtime(s.last))
-            print(f"  {s.agent:6s} {s.kind:11s} {s.sid}  last write {t}  {s.threads:4d} threads  {s.cwd}")
+            print(f"  {s.agent:6s} {s.kind:11s} {s.sid}  last write {t}  {s.threads:4d} threads  {real_folder(s.cwd)}")
             if a.verbose > 1:
                 name, generated = (s.name, False) if s.agent == "codex" else claude_name(s.transcript)
                 print(f"      name: {' '.join(name.split())[:120] + (' (generated title)' if generated else '') if name else '(none)'}")
