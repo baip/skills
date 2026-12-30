@@ -184,13 +184,13 @@ def adopt_summaries(apply):
     """Copy summaries from index.md lines into pages without a `summary:` field (one-time migration)."""
     pages = wikimeta.load_pages()
     idx = os.path.join(wikimeta.WIKI, "index.md")
-    found = index_summaries(open(idx, encoding="utf-8").read()) if os.path.exists(idx) else {}
+    found = index_summaries(wikimeta.read_text(idx)) if os.path.exists(idx) else {}
     n = 0
     for name, summ in sorted(found.items()):
         if name not in pages or summary_of(pages[name][0]["fields"]):
             continue
         path = pages[name][0]["path"]
-        text = open(path, encoding="utf-8").read()
+        text = pages[name][0]["text"]  # what the fields were read from: the write stops if the page changed since
         fm_end = text.index("\n---", 3)
         lines = text[:fm_end].split("\n")
         at = next((i for i, ln in enumerate(lines) if ln.startswith("title:")), None)
@@ -204,32 +204,32 @@ def adopt_summaries(apply):
             continue
         n += 1
         if apply:
-            wikimeta.atomic_write(path, new)
+            wikimeta.atomic_write(path, new, text)
     print(f"{n} page(s) {'given' if apply else 'would get (dry run)'} a summary: field from index.md")
 
 
 def plan(today=None):
-    """[(path, new_text, label)] for every generated field that is out of date."""
+    """[(path, old_text, new_text, label)] for every generated field that is out of date."""
     today = today or datetime.date.today().isoformat()
     pages = wikimeta.load_pages()
     changes = []
     for name, vs in sorted(pages.items()):
         if vs[0]["dir"] == "sources":
             continue
-        text = open(vs[0]["path"], encoding="utf-8").read()
+        text = vs[0]["text"]  # what the body was read from: the write stops if the page changed since
         new = fix_sources(pages, name, text)
         if new != text:
-            changes.append((vs[0]["path"], new, f"{name}: sources: re-derived from the body"))
+            changes.append((vs[0]["path"], text, new, f"{name}: sources: re-derived from the body"))
     if changes:  # index counts use the re-derived lists
-        for path, new, _ in changes:
+        for path, _, new, _ in changes:
             name = os.path.basename(path)[:-3]
             pages[name][0]["fields"] = wikimeta.parse_frontmatter(new)[0]
     idx = os.path.join(wikimeta.WIKI, "index.md")
     if os.path.exists(idx):
-        text = open(idx, encoding="utf-8").read()
+        text = wikimeta.read_text(idx)
         new = fix_index(pages, text, today)
         if new != text:
-            changes.append((idx, new, "index.md: counts or line metadata regenerated"))
+            changes.append((idx, text, new, "index.md: counts or line metadata regenerated"))
     return changes
 
 
@@ -239,16 +239,15 @@ def main():
         return adopt_summaries(apply)
     if "--nav" in sys.argv:
         idx = os.path.join(wikimeta.WIKI, "index.md")
-        return print(nav(wikimeta.load_pages(), open(idx, encoding="utf-8").read() if os.path.exists(idx) else "# Index\n"), end="")
+        return print(nav(wikimeta.load_pages(), wikimeta.read_text(idx) if os.path.exists(idx) else "# Index\n"), end="")
     changes = plan()
-    for path, new, label in changes:
-        old = open(path, encoding="utf-8").read()
+    for path, old, new, label in changes:
         if wikimeta.protected_text(new) != wikimeta.protected_text(old):
             print(f"SKIPPED {label}: protected text would change")
             continue
         print(label)
         if apply:
-            wikimeta.atomic_write(path, new)
+            wikimeta.atomic_write(path, new, old)
     print(f"{len(changes)} file(s) {'updated' if apply else 'would change (dry run)'}")
 
 

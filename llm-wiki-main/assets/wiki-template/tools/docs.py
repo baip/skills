@@ -44,7 +44,7 @@ from xml.etree import ElementTree as ET
 sys.dont_write_bytecode = True  # no __pycache__ inside the wiki, which may be cloud-synced
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wikimeta import (FP_VERSION, atomic_write, load_pages, parse_fingerprint, propagate,  # noqa: E402
-                      queue_reviews, source_states)
+                      queue_reviews, read_text, source_states)
 
 PENDING_HEADER = """# Pending review
 
@@ -80,9 +80,11 @@ def raw_root():
     if not root:
         cfg = os.path.join(WIKI, "tools", "config.json")
         try:
-            root = json.load(open(cfg, encoding="utf-8")).get("raw_root")
-        except (OSError, ValueError):
+            root = json.loads(read_text(cfg)).get("raw_root")
+        except FileNotFoundError:
             root = None
+        except (OSError, ValueError, AttributeError) as e:  # not "No raw root": the setting may well be there
+            sys.exit(f"Cannot read the raw root from {cfg}: {e}")
     if not root:
         sys.exit("No raw root: set raw_root in tools/config.json or $PROJECT_WIKI_RAW_ROOT.")
     root = os.path.realpath(os.path.expanduser(root))
@@ -98,7 +100,7 @@ def resolve(arg, root=None):
     if not os.path.isabs(p):
         p = os.path.join(root, p)
     real = os.path.realpath(p)
-    if real != root and not real.startswith(root + os.sep):
+    if real != root and not real.startswith(os.path.join(root, "")):  # a drive's root already ends with a separator
         sys.exit(f"{arg} is outside the raw root {root}; the wiki reads only files inside it.")
     if not os.path.exists(real):
         sys.exit(f"{arg} does not exist (moved or renamed? `docs.py locate PAGE`).")
@@ -114,7 +116,11 @@ def url_path(url):
     if not url.startswith("file://"):
         return None
     import urllib.request
-    return os.path.normpath(urllib.request.url2pathname(urllib.parse.urlparse(url).path))
+    parts = urllib.parse.urlparse(url)
+    path = urllib.request.url2pathname(parts.path)
+    if os.name == "nt" and parts.netloc and path.startswith("\\"):  # no drive letter: a network share
+        path = rf"\\{parts.netloc}{path}"
+    return os.path.normpath(path)
 
 
 def out_dir(*parts):
@@ -637,8 +643,9 @@ def tex_flatten(path, root_dir=None, seen=None, depth=0):
         missing += mi
         graphics += gr
         bibs += bi
-        out.append(code[:m.start()] + f"\n%% >>> begin {os.path.relpath(found, root_dir)}\n" + sub +
-                   f"\n%% <<< end {os.path.relpath(found, root_dir)}\n" + code[m.end():] + ("\n" if line.endswith("\n") else ""))
+        rel = os.path.relpath(found, root_dir).replace(os.sep, "/")
+        out.append(code[:m.start()] + f"\n%% >>> begin {rel}\n" + sub + f"\n%% <<< end {rel}\n" +
+                   code[m.end():] + ("\n" if line.endswith("\n") else ""))
     return "".join(out), missing, graphics, bibs
 
 
@@ -753,7 +760,7 @@ def cmd_text(a):
         if not shutil.which("pdftotext"):
             sys.exit("pdftotext not found: install poppler (brew install poppler).")
         out = os.path.join(d, base + ".txt")
-        subprocess.run(["pdftotext", "-layout", path, out], check=True)
+        subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", path, out], check=True)
         print(f"{out}\tPDF text layer (for search and exact quotes; read the rendered pages)")
         return
     if ext in TEXTUTIL and shutil.which("textutil"):
@@ -768,7 +775,7 @@ def cmd_text(a):
             sys.exit(f"{ext} files need Keynote/Pages to export a PDF; ask the user for a PDF rendition.")
         pdf = to_pdf(path, h)
         out = os.path.join(d, base + ".txt")
-        subprocess.run(["pdftotext", "-layout", pdf, out], check=True)
+        subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", pdf, out], check=True)
         print(f"{out}\ttext of the PDF conversion")
         return
     sys.exit(f"No text extractor for {ext} files.")
@@ -907,6 +914,9 @@ def cmd_stamp(a):
                      "and correct files:, or record the loss in the Reading history.")
         hashes = [sha8(p) for _, p in files]
         fp = FP_VERSION + " " + " ".join(hashes)
+        text = pg["text"]  # the page that named these files and holds the baseline: it must still be the one stamped
+        if read_text(pg["path"]) != text:
+            sys.exit(f"{name} was edited by another program meanwhile, so it was not stamped: run the command again")
         stored = pg["fields"].get("doc_fingerprint")
         queued = 0
         if stored:  # no baseline at all is a first ingest: nothing can be stale yet
@@ -915,14 +925,13 @@ def cmd_stamp(a):
                 what = "baseline incomplete or unreadable" if status == "incomplete" else "content hash"
                 deps = [e for e in review_entries(pages, name, kind, today, fp, what) if e[0] != name]
                 queued = queue_reviews(deps, PENDING_HEADER)
-        text = open(pg["path"], encoding="utf-8").read()
         head, sep, rest = text.partition("\n---\n")
         head = re.sub(r"^(doc_fingerprint|doc_checked):.*\n?", "", head + "\n", flags=re.M).rstrip("\n")
         head, n = re.subn(r"^(files:.*)$", lambda m: f'{m.group(1)}\ndoc_fingerprint: "{fp}"\ndoc_checked: {today}',
                           head, count=1, flags=re.M)
         if not n:
             sys.exit(f"{name}: no files: line in the frontmatter")
-        atomic_write(pg["path"], head + sep + rest)
+        atomic_write(pg["path"], head + sep + rest, text)
         print(f"stamped {name}: {fp}" + (f"  (queued {queued} dependent review(s) in pending.md)" if queued else ""))
     unmatched = sorted(wanted - matched - {"ALL"})
     if unmatched:

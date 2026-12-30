@@ -81,7 +81,7 @@ def cmd_touched(a):
     for page in a.pages:
         if page not in pages:
             sys.exit(f"unknown page {page}")
-        cause = f"wiki:{page}@{wikimeta.body_hash(open(pages[page][0]['path'], encoding="utf-8").read())}"
+        cause = f"wiki:{page}@{wikimeta.body_hash(wikimeta.read_text(pages[page][0]['path']))}"
         entries += entries_for(pages, page, cause, a.reason)
     report(entries)
 
@@ -112,7 +112,7 @@ def cmd_restated(a):
     pages = wikimeta.load_pages()
     if a.page not in pages:
         sys.exit(f"unknown page {a.page}")
-    cause = f"wiki:{a.page}@{wikimeta.body_hash(open(pages[a.page][0]['path'], encoding="utf-8").read())}"
+    cause = f"wiki:{a.page}@{wikimeta.body_hash(wikimeta.read_text(pages[a.page][0]['path']))}"
     today = datetime.date.today().isoformat()
     hits = restating_pages(pages, a.page, a.phrase)
     entries = [(d, cause, f"restates a claim corrected on [[{a.page}]] ({a.reason}; phrase \"{ph}\"): re-check · {today}")
@@ -142,11 +142,11 @@ def git(*args):
 
 def cmd_since(a):
     pages = wikimeta.load_pages()
-    diff = git("diff", "--name-only", a.rev, "--", *wikimeta.DIRS)
+    diff = git("diff", "--name-only", "-z", a.rev, "--", *wikimeta.DIRS)
     if diff.returncode:
         sys.exit(diff.stderr.strip())
     changed, new, added = [], [], []
-    for rel in diff.stdout.split():
+    for rel in diff.stdout.split("\0"):  # -z: git otherwise quotes and escapes names that are not ASCII
         name = os.path.basename(rel)[:-3] if rel.endswith(".md") else None
         if not name or name not in pages:
             continue  # deleted or not a page: lint reports broken links
@@ -154,7 +154,7 @@ def cmd_since(a):
         if old.returncode:
             new.append(name)  # new page: nothing could have relied on it yet
             continue
-        now = open(pages[name][0]["path"], encoding="utf-8").read()
+        now = wikimeta.read_text(pages[name][0]["path"])
         if wikimeta.body_hash(old.stdout) != wikimeta.body_hash(now):
             (added if additive(old.stdout, now) else changed).append(name)
     neutral = [n for n in changed if n in (getattr(a, "neutral", None) or [])]
@@ -165,7 +165,7 @@ def cmd_since(a):
         print(f"{len(added)} additive edit(s), only inserted lines, not propagated (count them in the log): {', '.join(added)}")
     entries = []
     for name in changed:
-        cause = f"wiki:{name}@{wikimeta.body_hash(open(pages[name][0]['path'], encoding="utf-8").read())}"
+        cause = f"wiki:{name}@{wikimeta.body_hash(wikimeta.read_text(pages[name][0]['path']))}"
         entries += entries_for(pages, name, cause, f"body changed since {a.rev}")
     print(f"{len(changed)} existing page(s) with changed content since {a.rev}: {', '.join(changed) or 'none'}")
     if new:
@@ -181,6 +181,11 @@ def cmd_done(a):
         n = wikimeta.resolve_reviews(a.pages, a.cause, a.outcome, a.basis)
     except ValueError as e:
         sys.exit(str(e))
+    except OSError as e:
+        sys.exit(f"stopped before all items were closed: {e}\nThey may be recorded in reviewed.md and still be open. "
+                 + ("Run the same command again: it records nothing twice." if a.cause else
+                    "Look at `review.py list`, and run the command again with --cause ID for each cause you reviewed: "
+                    "without it, done also closes what was queued since."))
     print(f"resolved {n} item(s) on {len(a.pages)} page(s) as {a.outcome}" + (f" (cause {a.cause})" if a.cause else ""))
 
 
@@ -277,13 +282,21 @@ def cmd_screen(a):
 def cmd_resolve(a):
     """Resolve many items from a file, one per line: PAGE<TAB>CAUSE<TAB>OUTCOME<TAB>BASIS (a screening pass's output)."""
     rows, bad = [], []
-    for i, line in enumerate(open(a.file, encoding="utf-8").read().splitlines(), 1):
+    try:
+        text = wikimeta.read_text(a.file, "utf-8-sig")  # PowerShell may write a BOM
+    except UnicodeDecodeError as e:     # and its > writes UTF-16 in version 5.1
+        sys.exit(f"{a.file} is not UTF-8 text ({e}): save it as UTF-8 and run the same command again")
+    except OSError as e:
+        sys.exit(f"cannot read the decisions, so nothing was resolved: {e}")
+    for i, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
         parts = line.split("\t")
         if len(parts) != 4 or parts[2] not in wikimeta.OUTCOMES:
             bad.append(f"line {i}: want PAGE<TAB>CAUSE<TAB>OUTCOME<TAB>BASIS with OUTCOME one of {', '.join(wikimeta.OUTCOMES)}")
             continue
+        if len(parts[3].strip()) < 10:
+            bad.append(f"line {i}: the basis is missing or too short (at least 10 characters)")
         rows.append([p.strip() for p in parts])
     if bad:
         sys.exit("\n".join(bad[:20]))
@@ -291,8 +304,11 @@ def cmd_resolve(a):
     for page, cause, outcome, basis in rows:
         try:
             k = wikimeta.resolve_reviews([page], cause, outcome, basis)
-        except ValueError as e:
+        except ValueError as e:     # pending.md or reviewed.md is not UTF-8
             sys.exit(f"{page} ({cause}): {e}")
+        except OSError as e:
+            sys.exit(f"stopped at {page} ({cause}) with {n} item(s) resolved: {e}\n"
+                     "Run the same command again: it closes what is still open and records nothing twice.")
         n += k
         if not k:
             missing.append(f"{page} ({cause})")

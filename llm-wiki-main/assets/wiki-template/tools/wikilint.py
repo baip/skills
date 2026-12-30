@@ -47,7 +47,7 @@ import sys
 
 sys.dont_write_bytecode = True  # no __pycache__ inside the wiki, which may be cloud-synced
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from wikimeta import WIKI, DIRS, FP_VERSION, ledger_parse, load_pages, links, parse_fingerprint, pending_parse, source_states  # noqa: E402
+from wikimeta import WIKI, DIRS, FP_VERSION, ledger_parse, load_pages, links, parse_fingerprint, pending_parse, read_bytes, read_text, source_states  # noqa: E402
 
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 PARTIAL_DATE = re.compile(r"^\d{4}(-\d{2}(-\d{2})?)?$")
@@ -244,7 +244,7 @@ def check_tools(wiki, warns, template=None):
         return
     for n in TOOLS:
         a, b = os.path.join(here, n), os.path.join(template, n)
-        if not os.path.isfile(a) or not os.path.isfile(b) or open(a, "rb").read() != open(b, "rb").read():
+        if not os.path.isfile(a) or not os.path.isfile(b) or read_bytes(a) != read_bytes(b):
             warns.append(("tools", f"tools/{n} differs from the installed skill: change it there, then run "
                                    "init_wiki.py --upgrade-tools (AGENTS.md §12)"))
 
@@ -263,7 +263,7 @@ def main():
     for n in ("index", "log", "pending", "reviewed"):
         p = os.path.join(WIKI, n + ".md")
         if os.path.exists(p):
-            specials[n] = open(p, encoding="utf-8").read()
+            specials[n] = read_text(p)
     errs, warns = [], []
 
     # identity
@@ -395,7 +395,7 @@ def main():
         errs.append(("ledger", f"reviewed.md {msg}"))
 
     import catalog
-    for path, _, label in catalog.plan():
+    for path, *_, label in catalog.plan():
         warns.append(("catalog", f"{label} (run tools/catalog.py --apply)"))
     check_tools(WIKI, warns)
 
@@ -424,11 +424,11 @@ def changed_pages(rev):
     """Page names changed since git REV, committed or not, including new untracked pages."""
     import subprocess
     out = set()
-    for args in (["diff", "--name-only", rev, "--"], ["ls-files", "--others", "--exclude-standard", "--"]):
+    for args in (["diff", "--name-only", "-z", rev, "--"], ["ls-files", "-z", "--others", "--exclude-standard", "--"]):
         r = subprocess.run(["git", "-C", WIKI, *args, *DIRS], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode:
             sys.exit(f"--since {rev}: {r.stderr.strip()}")
-        out |= {os.path.basename(p)[:-3] for p in r.stdout.split("\n") if p.endswith(".md")}
+        out |= {os.path.basename(p)[:-3] for p in r.stdout.split("\0") if p.endswith(".md")}
     return out
 
 

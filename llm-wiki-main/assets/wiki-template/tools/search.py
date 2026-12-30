@@ -242,12 +242,17 @@ def age_text(seconds):
 def report_index_age(root="."):
     """Print whether the qmd index is behind the pages. Exit 0 fresh, 1 stale, 2 qmd not set up."""
     import shutil, subprocess, time
-    if not shutil.which("qmd") or not os.path.exists(os.path.join(root, ".qmd")):
+    qmd = shutil.which("qmd")  # run this path: on Windows npm installs qmd.cmd, which subprocess does not find by name
+    if os.name == "nt":  # there which() looks first in the current folder, which may be a wiki
+        files = (os.path.join(d.strip('"'), "qmd" + e) for d in os.environ.get("PATH", "").split(";") if d for e in (".exe", ".cmd"))
+        qmd = next(filter(os.path.isfile, files), None)
+    if not qmd or not os.path.exists(os.path.join(root, ".qmd")):
         print("qmd is not set up in this wiki: search with tools/search.py")
         return 2
     try:
-        status = subprocess.run(["qmd", "status"], cwd=root, capture_output=True, text=True, timeout=120).stdout
-    except (OSError, subprocess.TimeoutExpired) as e:
+        status = subprocess.run([qmd, "status"], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=120, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as e:
         print(f"qmd status failed ({e}): search with tools/search.py")
         return 2
     r = index_age(root, status, time.time())
@@ -264,7 +269,8 @@ def report_index_age(root="."):
         return 0
     todo = max(r["changed"], r["pending"], abs((r["indexed"] or 0) - r["pages"]) if gap else 0)
     est = f", roughly {max(1, round(todo / 60))} min to embed" if todo else ""
-    print(f"Stale: offer the user `qmd update && qmd embed`{est}. Until it runs, search with tools/search.py, "
+    shell = " (in Windows PowerShell: `qmd update; if ($LASTEXITCODE -eq 0) { qmd embed }`)" if os.name == "nt" else ""
+    print(f"Stale: offer the user `qmd update && qmd embed`{shell}{est}. Until it runs, search with tools/search.py, "
           "which reads the pages themselves. `qmd cleanup` is only for now and then.")
     return 1
 
