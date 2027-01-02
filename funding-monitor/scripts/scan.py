@@ -40,6 +40,7 @@ import contextlib
 import datetime as dt
 import email.utils
 import errno
+import gzip
 import hashlib
 import html
 import http.client
@@ -54,6 +55,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -370,6 +372,27 @@ def _tld(host: str) -> str:
     return host.split(":")[0].rsplit(".", 1)[-1]
 
 
+class DamagedAnswer(http.client.HTTPException):
+    """The compressed data of an answer is damaged or cut short. Another try may bring all of it."""
+
+
+def _decompress(body: bytes, headers=None) -> bytes:
+    """The answer without its gzip compression. urllib asks for uncompressed answers, but some servers
+    compress now and then all the same. The first bytes tell, also for a sitemap stored as .xml.gz,
+    which can arrive compressed twice."""
+    for _ in range(2):
+        if not body.startswith(b"\x1f\x8b\x08"):
+            break
+        try:
+            body = gzip.decompress(body)
+        except (OSError, EOFError, zlib.error) as e:
+            raise DamagedAnswer(f"the gzip-compressed answer is damaged or cut short ({e})") from e
+    other = {x.strip().lower() for x in ((headers.get("Content-Encoding") if headers else "") or "").split(",")}
+    if body and (other := sorted(other & {"br", "compress", "deflate", "zstd"})):
+        raise ValueError(f"the server sent a compressed answer that scan.py cannot read (Content-Encoding: {', '.join(other)})")
+    return body
+
+
 def _request(url: str, data: dict | None = None, headers: dict | None = None, timeout: int = TIMEOUT,
              mark_down: bool = True, attempts: int = 3) -> bytes:
     hdrs = {"User-Agent": UA}
@@ -389,6 +412,7 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
         raise urllib.error.URLError("network unreachable: no host could be reached in this run")
     last = None
     tries = 0
+    cut = False  # whether an answer arrived damaged or in part, so the host is not down
     for attempt in range(attempts):
         tries += 1
         # Each try needs a new Request. urllib changes the one it sends through a proxy, and used a third
@@ -397,9 +421,9 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
         answered = False
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=_TLS_CTX.get(host)) as r:
-                answered = True
+                answered = _NET["any_success"] = True
                 out = r.read()
-            _NET["any_success"] = True
+            out = _decompress(out, getattr(r, "headers", None))
             who = _blocked_by(out)
             if who:
                 raise BlockedError(f"blocked by bot protection ({who}). Check it in your own browser")
@@ -411,6 +435,7 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
             if e.code in (403, 429, 503):
                 try:
                     e.body = e.read()  # kept for the caller, because it can be read only once
+                    e.body = _decompress(e.body, e.headers)
                     who = _blocked_by(e.body)
                 except Exception:  # noqa: BLE001
                     who = ""
@@ -421,6 +446,7 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
             last = e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
             last = e
+            cut = cut or answered and not isinstance(e, TimeoutError)
             if _REFUSAL_RX.search(str(getattr(e, "reason", e))):
                 # A policy answer from the agent's own network, not a transient failure: no retry.
                 raise _refusal(host, e) from e
@@ -442,7 +468,7 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
             and (_NET["any_success"] or not unreached - {host}))
     # Mark a host down only after all three tries failed, and never because of a side request
     # such as robots.txt, so one failed request does not take a site offline for the run.
-    if mark_down and max(tries, _NET["misses"].get(host, 0)) >= 3 and not isinstance(last, urllib.error.HTTPError):
+    if mark_down and max(tries, _NET["misses"].get(host, 0)) >= 3 and not cut and not isinstance(last, urllib.error.HTTPError):
         _NET["down_hosts"].add(host)
         if hint:
             _NET["hinted"].add(host)
@@ -722,7 +748,7 @@ def h_sam(ch: dict, prof: dict, ctx: dict) -> list[dict]:
         except urllib.error.HTTPError as e:
             body = ""
             try:
-                body = _clean((getattr(e, "body", None) or e.read()).decode("utf-8", "replace"))[:160]
+                body = _clean(_decompress(getattr(e, "body", None) or e.read()).decode("utf-8", "replace"))[:160]
             except Exception:  # noqa: BLE001
                 pass
             hint = {401: "key rejected", 403: "key rejected or not yet active", 404: "no data, or key invalid (SAM.gov returns 404 for both)",

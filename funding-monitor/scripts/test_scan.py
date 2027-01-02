@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import datetime as dt
 import errno
+import gzip
 import importlib.util
 import io
 import json
@@ -57,18 +58,20 @@ def one_moment(token="Ab12"):
 </html>""")
 
 
-PAGES = {}   # path -> (status, body); tests change these between runs
+PAGES = {}   # path -> (status, body, *headers); tests change these between runs
 ROBOTS = "User-agent: *\nDisallow: /private\n"
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         if self.path == "/robots.txt":
-            status, body = 200, ROBOTS
+            status, body, headers = 200, ROBOTS, []
         else:
-            status, body = PAGES.get(self.path, (404, "<html><body>not here</body></html>"))
-        data = body.encode()
+            status, body, *headers = PAGES.get(self.path, (404, "<html><body>not here</body></html>"))
+        data = body if isinstance(body, bytes) else body.encode()
         self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -1158,7 +1161,7 @@ class Robustness(Base):
                 if "good" in url:
                     return {"opportunitiesData": [{"noticeId": "n1", "title": "Materials", "postedDate": "2027-01-09"}]}
                 e = scan.urllib.error.HTTPError(url, code, "x", {}, None)
-                e.body = b"quota message"
+                e.body = gzip.compress(b"quota message")
                 raise e
             return f
         ch = channel("sam", "", handler="sam", organizations=["good", "other"])
@@ -1365,6 +1368,19 @@ class Windows(Base):
         scan._NET["any_success"] = True
         with mock.patch.object(scan.urllib.request, "urlopen", side_effect=[cut, io.BytesIO(b"whole")]), mock.patch.object(scan.time, "sleep"):
             self.assertEqual(scan._request("https://h.example/a"), b"whole")
+        scan._NET.update(any_success=False)  # also as the first request of a run, and the host stays in use
+        with mock.patch.object(scan.urllib.request, "urlopen", return_value=cut), mock.patch.object(scan.time, "sleep"):
+            with self.assertRaises(scan.http.client.IncompleteRead):
+                scan._request("https://h.example/a")
+        self.assertEqual((scan._NET["any_success"], scan._NET["down_hosts"]), (True, set()))
+        with mock.patch.object(scan.urllib.request, "urlopen", side_effect=[cut, cut, TimeoutError("timed out")]), mock.patch.object(scan.time, "sleep"):
+            self.assertRaises(TimeoutError, scan._request, "https://h.example/a")
+        self.assertEqual(scan._NET["down_hosts"], set())
+        scan._NET.update(any_success=False)
+        reset = mock.MagicMock(**{"__enter__.return_value.read.side_effect": ConnectionResetError("reset")})
+        with mock.patch.object(scan.urllib.request, "urlopen", side_effect=[reset] * 3 + [io.BytesIO(b"whole")]), mock.patch.object(scan.time, "sleep"):
+            self.assertRaises(ConnectionResetError, scan._request, "https://h.example/a")
+            self.assertEqual(scan._request("https://h.example/b"), b"whole")
 
     def test_one_slow_start_does_not_take_a_host_offline(self):
         answers = [TimeoutError("timed out"), io.BytesIO(b"<rss><channel></channel></rss>")]
@@ -2113,6 +2129,80 @@ class ProxyWithoutAnswer(Base):
             with self.proxied("handshake"), contextlib.redirect_stdout(buf):
                 scan.cmd_check(prof, argparse.Namespace(channel=cid, blocked=False))
             self.assertIn(scan.PROXY_HINT, buf.getvalue())
+
+
+GZIP = ("Content-Encoding", "gzip")
+
+
+class Compressed(Base):
+    """Some servers compress their answers although scan.py asks them not to, and not every time."""
+    CHANNELS = {
+        "page": {"/p": page("Program", "<p>Applications due March 15, 2027.</p>" + FILLER)},
+        "web": {"/w": '<a href="/opp/1">Opportunity number one is here</a>' + FILLER},
+        "rss": {"/r": FEED.format(title="Materials call", link="http://x/1")},
+        "sitemap": {"/s": sitemap([("/a/", TODAY.isoformat())]),
+                    "/a/": page("Award A", "<p>Deadline: March 5, 2027</p>" + FILLER)},
+        "embedded": {"/e": '<script>const rows = [{"number": "N-1", "title": "Embedded call", "posted": "2027-01-08"}]</script>'},
+    }
+
+    def scan_all(self, zipped):
+        PAGES.clear()
+        for pages in self.CHANNELS.values():
+            for path, text in pages.items():
+                PAGES[path] = (200, *zipped(text)) if zipped else (200, text)
+        return self.run_scan(profile(
+            channel("p", "/p"), channel("w", "/w", handler="web", link_pattern="/opp/"), channel("r", "/r", handler="rss"),
+            channel("s", "/s", handler="sitemap", page_delay=0), channel("e", "/e", handler="browser", embedded_json="rows")))
+
+    def test_every_kind_of_channel_reads_a_compressed_answer(self):
+        def what(r):
+            return r["channel"], r["title"], r["close"], r["doc_type"], r["text"]
+        plain = sorted(map(what, self.scan_all(None)[2]))
+        self.assertEqual([x[0] for x in plain], ["e", "p", "r", "s", "w"])
+        for zipped in (lambda t: (gzip.compress(t.encode()), GZIP), lambda t: (gzip.compress(t.encode()),),
+                       lambda t: (gzip.compress(gzip.compress(t.encode())), GZIP)):
+            (self.dir / "state.json").unlink()
+            _, summary, items = self.scan_all(zipped)
+            self.assertEqual(sorted(map(what, items)), plain)
+            self.assertEqual((summary["failed_channels"], summary["thin_channels"]), ([], []))
+
+    def test_a_page_that_is_sometimes_compressed_is_unchanged(self):
+        self.scan_all(None)
+        for zipped in (lambda t: (gzip.compress(t.encode()), GZIP), None):
+            _, summary, items = self.scan_all(zipped)
+            self.assertEqual((items, summary["failed_channels"], summary["thin_channels"]), ([], [], []))
+
+    def test_compressed_block_page_is_recognized(self):
+        for status in (200, 403, 503):
+            PAGES["/c"] = (status, gzip.compress(one_moment().encode()), GZIP)
+            with mock.patch.object(scan.time, "sleep"), self.assertRaises(scan.BlockedError):
+                scan._request(BASE + "/c")
+
+    def test_damaged_answer_is_tried_again_and_then_fails(self):
+        whole = gzip.compress(FEED.format(title="Materials call", link="http://x/1").encode())
+        damaged = (whole[:-20], whole[:5], whole[:40] + b"????" + whole[44:])
+        for data in damaged:
+            scan._NET.update(any_success=False, down_hosts=set(), misses={})
+            with mock.patch.object(scan.urllib.request, "urlopen", side_effect=[io.BytesIO(data), io.BytesIO(whole)]), \
+                    mock.patch.object(scan.time, "sleep"):
+                self.assertIn(b"Materials call", scan._request("https://h.example/a"))
+            PAGES["/d"] = (200, data, GZIP)
+            with mock.patch.object(scan.time, "sleep"):
+                code, summary, items = self.run_scan(profile(channel("d", "/d", handler="rss")))
+            self.assertEqual((code, items, summary["failed_channels"]), (0, [], ["d"]))
+            self.assertIn("damaged or cut short", "".join(summary["log"]))
+            self.assertEqual(scan._NET["down_hosts"], set())  # the host answers, so its other pages are read
+
+    def test_other_compression_is_named(self):
+        for encoding in ("br", "zstd", "deflate", "compress"):
+            PAGES["/b"] = (200, b"\x0b\x02\x80\x03", ("Content-Encoding", encoding))
+            with mock.patch.object(scan.time, "sleep") as slept:
+                _, summary, _ = self.run_scan(profile(channel("b", "/b")))
+            self.assertEqual((summary["failed_channels"], slept.call_count), (["b"], 0))  # not tried again
+            self.assertIn(f"Content-Encoding: {encoding}", "".join(summary["log"]))
+        for harmless in ("identity", "", "utf-8"):
+            PAGES["/b"] = (200, page("Plain", FILLER), ("Content-Encoding", harmless))
+            self.assertIn(b"Plain", scan._request(BASE + "/b"))
 
 
 class Markers(unittest.TestCase):
