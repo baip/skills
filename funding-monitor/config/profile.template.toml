@@ -633,10 +633,9 @@ enabled = false
 tags = ["biomedical", "computing", "foundation"]
 
 # Named programs: foundations, societies and companies. Selection and eligibility notes are in
-# references/foundations.md. A site that blocks scripts is a rendered page watch when the agent's
-# own browser tool loads it, and a browser check-in (check_in_browser) only when that tool is
-# blocked too. Check-ins are shown as reminders from a month before their calls usually open
-# through their deadlines.
+# references/foundations.md. A site that blocks scripts is a rendered page watch when the agent
+# can read it, and a browser check-in (check_in_browser) only when it cannot. Check-ins are shown
+# as reminders from a month before their calls usually open through their deadlines.
 
 [[channel]]
 id = "program-keck"

@@ -261,6 +261,7 @@ class StateAndMerging(Base):
         _, summary, items = self.run_scan(profile(channel("p", "/p")))
         self.assertEqual(items, [])
         self.assertTrue(any("new baseline" in m for m in summary["log"]))
+        self.assertEqual(summary["agent_checks"], [])
         st = self.state()
         self.assertEqual(st["pages"]["p"]["v"], scan.PAGE_SCHEME)
         self.assertNotIn("page_fingerprints", st)
@@ -271,8 +272,13 @@ class StateAndMerging(Base):
         st = self.state()
         st["pages"]["p"]["how"] = "rendered"
         (self.dir / "state.json").write_text(json.dumps(st))
-        _, _, items = self.run_scan(profile(channel("p", "/p")))
-        self.assertEqual(items, [])
+        _, summary, items = self.run_scan(profile(channel("p", "/p")))
+        self.assertEqual((items, summary["failed_channels"]), ([], []))
+        [entry] = summary["agent_checks"]  # what changed since cannot be told, so the agent reads it once
+        self.assertEqual(entry["kind"], "browse")
+        self.assertIn("first read with handler 'page', so changes since 2027-01-10 cannot be told", entry["reason"])
+        self.assertIn("This program supports research", Path(entry["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(self.run_scan(profile(channel("p", "/p")))[1]["agent_checks"], [])
 
     def test_watch_items_are_not_merged(self):
         PAGES["/a"] = (200, page("Funding Opportunities for Researchers Page", FILLER + "<p>NSF 26-501</p>"))
@@ -618,7 +624,7 @@ class Sitemap(Base):
         PAGES["/page-sitemap.xml"] = (200, sitemap([("/awards/a/", self.RECENT)], cdata=True))
         _, summary, items = self.run_scan(profile(ch), state=False)
         self.assertEqual(len(items), 1)
-        self.assertIn("a child sitemap could not be read", summary["agent_checks"][0]["reason"])
+        self.assertIn("1 of its child sitemaps could not be read", summary["agent_checks"][0]["reason"])
 
     def test_nested_index_without_a_matching_child_is_fine_when_others_match(self):
         ch = self.site(True)
@@ -2261,6 +2267,165 @@ class ScriptedBlocks(Base):
                 self.assertNotIn("unparseable", "".join(summary["log"]))
 
 
+    DENIED = {"Cloudflare challenge": "<html><head><title>Just a moment...</title></head><body>checking</body></html>",
+              "HTTP 403": "<html><body>Forbidden</body></html>"}
+
+    def test_blocked_channel_goes_to_the_agent_first(self):
+        for who, body in self.DENIED.items():
+            for handler, hint in (("rss", "is a feed"), ("sitemap", "is a sitemap"), ("web", ""), ("page", "")):
+                (self.dir / "state.json").unlink(missing_ok=True)
+                PAGES["/c"] = (403, body)
+                prof = profile(channel("c", "/c", handler=handler, agent_check="always"))
+                for run in range(3):
+                    code, summary, items = self.run_scan(prof)
+                    self.assertEqual((code, items, summary["blocked_channels"], summary["failed_channels"]), (0, [], ["c"], ["c"]))
+                    [entry] = summary["agent_checks"]
+                    self.assertEqual((entry["kind"], entry["url"]), ("browse", BASE + "/c"))
+                    self.assertIn(f"({who}), so open it with your own browser tool", entry["reason"])
+                    self.assertIn("Look for anything since " + ("2027-01-02" if run == 0 else ""), entry["reason"])
+                    self.assertIn(hint, entry["reason"])
+                    self.assertEqual("This address" in entry["reason"], bool(hint))
+                    self.assertEqual([(f["id"], f["kind"]) for f in summary["failing_channels"]], [("c", "blocked")] * (run == 2))
+                    self.assertNotEqual(self.state()["last_run"]["c"], TODAY.isoformat())
+                self.assertIn("make it a rendered page watch of that page, otherwise a browser check-in", self.md)
+                self.assertNotIn("check these in your own browser", self.md)
+                self.assertIn("**Channels that failed this run (see the run log):** c.", self.md)
+                self.assertIn("only when the agent has no browser tool or is turned away too", self.md)
+
+    def test_blocked_page_is_compared_with_the_last_good_read_later(self):
+        prof = profile(channel("c", "/c"))
+        PAGES["/c"] = (200, page("Program", FILLER))
+        self.run_scan(prof)
+        PAGES["/c"] = (403, self.DENIED["HTTP 403"])
+        [entry] = self.run_scan(prof)[1]["agent_checks"]
+        self.assertIn("The scanner last read it on 2027-01-10", entry["reason"])
+        PAGES["/c"] = (200, page("Program", FILLER + "<p>Applications due March 15, 2027.</p>"))
+        _, summary, items = self.run_scan(prof)
+        self.assertEqual([r["doc_type"] for r in items], ["page changed"])
+        self.assertEqual((summary["agent_checks"], summary["blocked_channels"]), ([], []))
+
+    def test_first_read_after_a_conversion_goes_to_the_agent_once(self):
+        """A feed that was blocked and is now a page watch: what is new on the page cannot be told."""
+        PAGES["/feed"] = (403, self.DENIED["HTTP 403"])
+        self.run_scan(profile(channel("c", "/feed", handler="rss")))
+        PAGES["/news"] = (200, page("News", FILLER * 5 + "<p>New call, applications due March 15, 2027.</p>"))
+        prof = profile(channel("c", "/news"))
+        _, summary, items = self.run_scan(prof)
+        self.assertEqual([r["doc_type"] for r in items], ["page now watched"])
+        [entry] = summary["agent_checks"]
+        self.assertIn("first read of this page", entry["reason"])
+        self.assertIn("Look for anything since 2027-01-01", entry["reason"])
+        self.assertIn("applications due March 15", Path(entry["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(self.run_scan(prof)[1]["agent_checks"], [])
+        self.assertEqual(self.run_scan(profile(channel("new", "/news")))[1]["agent_checks"], [])  # a new channel is no conversion
+
+    def test_first_scan_of_a_blocked_channel_names_its_own_window(self):
+        PAGES["/c"] = (403, self.DENIED["HTTP 403"])
+        [entry] = self.run_scan(profile(channel("c", "/c", handler="rss")), days=None)[1]["agent_checks"]
+        self.assertIn("since 2026-11-11", entry["reason"])
+
+    def test_other_failures_do_not_go_to_the_agent(self):
+        for status in (401, 404, 500):
+            PAGES["/c"] = (status, "<html><body>no</body></html>")
+            with mock.patch.object(scan.time, "sleep"):
+                _, summary, _ = self.run_scan(profile(channel("c", "/c")), state=False)
+            self.assertEqual((summary["failed_channels"], summary["blocked_channels"], summary["agent_checks"]), (["c"], [], []))
+
+    def test_which_failures_are_handed_over(self):
+        plain, challenge = "s: {}failed: HTTP Error 403: Forbidden", "s: {}failed: <urlopen error HTTP 403, blocked by bot protection (Cloudflare challenge)>"
+        for handler, line, blocked in (
+                ("simpler", plain.format("query 'x' "), False), ("simpler", challenge.format("query 'x' "), False),  # an API has no page
+                ("browser", "s: rendering failed: HTTP 403", True), ("web", plain.format("fetch "), True), ("web", challenge.format("fetch "), True),
+                ("web", "s: fetch failed: <urlopen error h.example refused by this agent's network (proxy answered 403). The site may be up>", False),
+                ("web", "s: fetch failed: HTTP Error 404: Not Found", False)):
+            ctx = {"log": []}
+            for _ in range(2):  # a channel that was handed over already gets no second entry
+                self.assertEqual(scan._hand_off_blocked({"id": "s", "handler": handler}, ctx, [line], 8), blocked, (handler, line))
+            self.assertEqual(len(ctx.get("agent_checks", [])), int(blocked), (handler, line))
+
+    def test_a_channel_that_was_read_in_part_is_not_blocked(self):
+        PAGES["/s"] = (200, sitemap([("/a/", TODAY.isoformat()), ("/b/", TODAY.isoformat())]))
+        PAGES["/a/"] = (200, page("Award A", FILLER))
+        for who, named in (("HTTP 403", "HTTP Error 403"), ("Cloudflare challenge", "<urlopen error HTTP 403, blocked by bot protection (Cloudflare")):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            PAGES["/b/"] = (403, self.DENIED[who])
+            _, summary, items = self.run_scan(profile(channel("s", "/s", handler="sitemap", page_delay=0)))
+            self.assertEqual((len(items), summary["blocked_channels"], summary["failed_channels"]), (2, [], []))
+            self.assertIn(f"could not be fetched: {BASE}/b/ ({named}", summary["agent_checks"][0]["reason"])
+
+    def test_blocked_child_sitemap_is_named(self):
+        PAGES["/i"] = (200, sitemap([("/s1", ""), ("/s3", ""), ("/s2", "")], tag="sitemap"))
+        PAGES["/s1"], PAGES["/s2"] = (200, sitemap([("/a/", TODAY.isoformat())])), (403, self.DENIED["HTTP 403"])
+        PAGES["/s3"] = (404, "gone")
+        PAGES["/a/"] = (200, page("Award A", FILLER))
+        _, summary, items = self.run_scan(profile(channel("s", "/i", handler="sitemap", page_delay=0)))
+        self.assertEqual((len(items), summary["partly_failed_channels"]), (1, ["s"]))
+        self.assertIn(f"({BASE}/s3: HTTP Error 404: Not Found, {BASE}/s2: HTTP Error 403: Forbidden). Look for anything since 2027-01-02",
+                      summary["agent_checks"][0]["reason"])
+
+    def test_blocked_child_sitemap_beside_a_quiet_one(self):
+        """The other child was read and has nothing new, so the channel is read in part, not blocked."""
+        PAGES["/i"] = (200, sitemap([("/s1", ""), ("/s2", "")], tag="sitemap"))
+        PAGES["/s1"], PAGES["/s2"] = (200, sitemap([("/a/", "2026-06-01")])), (403, self.DENIED["HTTP 403"])
+        for _ in range(3):
+            _, summary, _ = self.run_scan(profile(channel("s", "/i", handler="sitemap", page_delay=0)))
+            self.assertEqual((summary["partly_failed_channels"], summary["failed_channels"], summary["blocked_channels"]), (["s"], [], []))
+            self.assertIn(f"{BASE}/s2: HTTP Error 403", summary["agent_checks"][0]["reason"])
+        self.assertEqual(summary["failing_channels"], [])
+
+    def test_old_snapshot_of_another_handler_gives_no_date(self):
+        PAGES["/c"] = (200, page("Program", FILLER))
+        self.run_scan(profile(channel("c", "/c")))
+        PAGES["/c"] = (403, self.DENIED["HTTP 403"])
+        [entry] = self.run_scan(profile(channel("c", "/c", handler="rss")))[1]["agent_checks"]
+        self.assertIn("Look for anything since 2027-01-02", entry["reason"])
+
+    def test_second_page_of_a_list_that_is_blocked_is_handed_over(self):
+        PAGES["/l"] = (200, page("List", '<a href="/opp/1">Opportunity number one is here</a> <a rel="next" href="/l2">Next</a>' + FILLER))
+        for who, body in self.DENIED.items():
+            (self.dir / "state.json").unlink(missing_ok=True)
+            PAGES["/l2"] = (403, body)
+            _, summary, _ = self.run_scan(profile(channel("w", "/l", handler="web", link_pattern="/opp/", max_next_pages=2)))
+            self.assertEqual((summary["blocked_channels"], summary["partly_failed_channels"]), ([], ["w"]))
+            [entry] = summary["agent_checks"]
+            self.assertIn(f"page 2 ({BASE}/l2) could not be read", entry["reason"])
+            self.assertIn(who if who != "HTTP 403" else "403", entry["reason"])
+            self.assertIn("Look for anything since 2027-01-02", entry["reason"])
+
+    def test_an_id_used_twice_by_mistake_hides_no_failure(self):
+        PAGES["/a"] = PAGES["/b"] = (403, self.DENIED["HTTP 403"])
+        prof = profile(channel("c", "/a", handler="rss"), channel("c", "/b", handler="rss"))
+        for _ in range(3):
+            _, summary, _ = self.run_scan(prof)
+            self.assertEqual(summary["failed_channels"], ["c", "c"])
+            self.assertEqual([e["url"] for e in summary["agent_checks"]], [BASE + "/a", BASE + "/b"])
+        self.assertEqual([f["kind"] for f in summary["failing_channels"]], ["blocked"])
+
+    def test_embedded_records_posted_during_a_block_are_read_later(self):
+        """Without Playwright the agent reads the page meanwhile, and the next plain request reaches back."""
+        rows = '<script>const rows = [{"number": "N-1", "title": "Call posted during the block", "posted": "%s"}]</script>'
+        prof = profile(channel("e", "/e", handler="browser", embedded_json="rows", frequency="weekly"))
+        scan.playwright_available, since = lambda: False, []
+        try:
+            PAGES["/e"] = (200, rows % "2026-06-01")
+            self.run_scan(prof)
+            for week in range(1, 5):
+                day = TODAY + dt.timedelta(7 * week)
+                scan._today = lambda day=day: day
+                PAGES["/e"] = (403, self.DENIED["Cloudflare challenge"]) if week < 4 else (200, rows % "2027-01-16")
+                _, summary, items = self.run_scan(prof)
+                if week < 4:
+                    self.assertEqual((items, summary["partly_failed_channels"], summary["failed_channels"]), ([], ["e"], []))
+                    [entry] = summary["agent_checks"]
+                    self.assertIn("blocked by bot protection (Cloudflare challenge)", entry["reason"])
+                    self.assertIn("Playwright is not installed here", entry["reason"])
+                    since.append(entry["reason"][-10:])
+        finally:
+            scan.playwright_available = _playwright_available
+        self.assertEqual([r["title"] for r in items], ["Call posted during the block"])
+        self.assertEqual(since, ["2027-01-09", "2027-01-08", "2027-01-08"])  # never later than the last good read
+
+
 FAKE = {}  # channel id -> "challenge", "ok" or "fail": what the fake handler does on its next run
 
 
@@ -2415,6 +2580,8 @@ def _chromium_ok() -> bool:
 
 @unittest.skipUnless(_chromium_ok(), "Playwright with Chromium is not installed")
 class Rendered(Base):
+    ROWS = r"^(?P<number>N-\d)\t(?P<title>[^\t\n]+)\t(?P<posted>[^\t\n]+)$"  # row_selector would wait for more than two rows
+
     def test_browser_without_fields_is_a_watch(self):
         PAGES["/r"] = (200, page("Rendered", FILLER + '<nav><a href="/x">Navigation link text here</a></nav>'))
         _, summary, items = self.run_scan(profile(channel("r", "/r", handler="browser", wait_ms=0)))
@@ -2431,7 +2598,7 @@ class Rendered(Base):
         for _ in range(3):
             _, summary, _ = self.run_scan(prof)
             self.assertEqual((summary["failed_channels"], summary["blocked_channels"]), ([], []))
-            self.assertIn("bot-protection screen", summary["agent_checks"][0]["reason"])
+            self.assertIn("bot-protection screen (Cloudflare challenge). Look for anything since 2027-01-02", summary["agent_checks"][0]["reason"])
             self.assertFalse(any("blocked by bot protection" in m for m in summary["log"]))
         self.assertEqual(self.state()["last_run"]["c"], TODAY.isoformat())
         self.assertEqual([(f["id"], f["kind"]) for f in summary["failing_channels"]], [("c", "challenge")])
@@ -2448,6 +2615,108 @@ class Rendered(Base):
         _, summary, _ = self.run_scan(profile(channel("a", "/a", handler="browser", wait_ms=0)))
         self.assertEqual(summary["failed_channels"], [])
         self.assertEqual([e["kind"] for e in summary["agent_checks"]], ["browse"])
+
+    def test_rendered_plain_403_fails_and_is_handed_over(self):
+        PAGES["/a"] = (403, "<html><body>Forbidden</body></html>")
+        _, summary, _ = self.run_scan(profile(channel("a", "/a", handler="browser", wait_ms=0)))
+        self.assertEqual((summary["failed_channels"], summary["blocked_channels"]), (["a"], ["a"]))
+        self.assertIn("turned away the scripted request (HTTP 403)", summary["agent_checks"][0]["reason"])
+        for _ in range(2):
+            self.run_scan(profile(channel("a", "/a", handler="browser", wait_ms=0)))
+        self.assertIn("nothing to change while the agent can read the page", self.md)
+        self.assertNotIn("make it a rendered page watch", self.md)
+
+    def test_rendered_watch_behind_a_block_names_its_last_read(self):
+        prof = profile(channel("a", "/a", handler="browser", wait_ms=0))
+        PAGES["/a"] = (200, page("Program", FILLER))
+        self.run_scan(prof)
+        for body in ("<html><body>Forbidden</body></html>", "<html><head><title>Just a moment...</title></head><body>checking</body></html>"):
+            PAGES["/a"] = (403, body)
+            [entry] = self.run_scan(prof)[1]["agent_checks"]
+            self.assertIn("The scanner last read it on 2027-01-10", entry["reason"])
+
+    def test_rendered_rows_without_a_match_for_the_filter_are_read(self):
+        PAGES["/r"] = (200, page("Calls", "<table><tr><td>N-1</td><td>Other call</td><td>January 9, 2027</td></tr></table>" + FILLER))
+        ch = channel("r", "/r", handler="browser", wait_ms=0, row_regex=self.ROWS, filter={"field": "title", "regex": "Limited"})
+        _, summary, items = self.run_scan(profile(ch))
+        self.assertEqual((items, summary["partly_failed_channels"]), ([], []))
+
+    def test_rendered_page_that_does_not_show_the_embedded_records(self):
+        """The page is readable, but its records were not read: neither a quiet month nor a full read."""
+        PAGES["/r"] = (200, page("Calls", FILLER + "<p>New materials call posted January 7, 2027.</p>"))
+        ch = channel("r", "/r", handler="browser", wait_ms=0, embedded_json="rows")
+        refused, real = scan.urllib.error.HTTPError(ch["url"], 403, "Forbidden", {}, None), scan._request
+        with mock.patch.object(scan, "_request", side_effect=refused):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                scan.cmd_check(profile(ch), argparse.Namespace(channel=None, blocked=False))
+            self.assertIn("- r: FAILED", buf.getvalue())
+            self.assertEqual(self.run_scan(profile(ch))[1]["partly_failed_channels"], ["r"])
+        self.assertIs(scan._request, real)
+
+    def test_rendered_rows_without_playwright_name_the_window(self):
+        scan.playwright_available = lambda: False
+        try:
+            for kw, dated in (({"row_regex": self.ROWS}, True), ({}, False)):
+                (self.dir / "state.json").unlink(missing_ok=True)
+                [entry] = self.run_scan(profile(channel("r", "/r", handler="browser", **kw)), days=None)[1]["agent_checks"]
+                self.assertEqual("Look for anything since 2026-11-11" in entry["reason"], dated)
+        finally:
+            scan.playwright_available = _playwright_available
+
+    def test_rendered_links_behind_a_challenge_keep_their_date(self):
+        ch = channel("l", "/l", handler="browser", wait_ms=0, link_pattern="/opp/", frequency="weekly")
+        PAGES["/l"] = (200, page("Calls", '<a href="/opp/1">Opportunity number one is here</a>' + FILLER))
+        self.run_scan(profile(ch))
+        PAGES["/l"] = (403, "<html><head><title>Just a moment...</title></head><body>checking</body></html>")
+        for week in (1, 2, 3):
+            day = TODAY + dt.timedelta(7 * week)
+            scan._today = lambda day=day: day
+            [entry] = self.run_scan(profile(ch))[1]["agent_checks"]
+        self.assertIn("Look for anything since 2027-01-08", entry["reason"])
+
+    def test_rendered_rows_behind_a_block_are_read_later(self):
+        """Rows are kept by their posting date, so the days of the block must not count as read."""
+        table = "<table><tr><td>N-1</td><td>Call posted during the block</td><td>January 16, 2027</td></tr></table>" + FILLER
+        challenge = (200, "<html><head><title>Just a moment...</title></head><body>checking</body></html>")
+        for blocks in ([(403, "<html><body>Forbidden</body></html>")] * 2, [challenge] * 2, [challenge, (200, page("Calls", FILLER))]):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            prof = profile(channel("r", "/r", handler="browser", wait_ms=0, row_regex=self.ROWS, frequency="weekly"))
+            for week in range(4):
+                day = TODAY + dt.timedelta(7 * week)
+                scan._today = lambda day=day: day
+                PAGES["/r"] = (200, page("Calls", table.replace("January 16, 2027", "June 1, 2026"))) if week == 0 else \
+                    blocks[week - 1] if week < 3 else (200, page("Calls", table))
+                _, summary, items = self.run_scan(prof)
+                self.assertEqual(summary["failed_channels"] + summary["partly_failed_channels"], ["r"] * (week in (1, 2)))
+            self.assertEqual([r["title"] for r in items], ["Call posted during the block"])
+
+    def test_embedded_records_when_the_rendering_finds_none(self):
+        """Neither a missing Chromium nor a page without rows shows what was posted, so the window stays open."""
+        ch = channel("r", "/r", handler="browser", wait_ms=0, embedded_json="rows", row_regex=self.ROWS)
+        PAGES["/r"] = (200, page("Calls", FILLER))
+        from playwright.sync_api import BrowserType, Page
+        for broken, reason in ((contextlib.nullcontext(), "no rows matched"),
+                               (mock.patch.object(BrowserType, "launch", side_effect=RuntimeError("no browser")), "Chromium is not available"),
+                               (mock.patch.object(Page, "goto", side_effect=RuntimeError("timeout")), "could not be rendered here")):
+            (self.dir / "state.json").unlink(missing_ok=True)
+            with broken:
+                _, summary, _ = self.run_scan(profile(ch))
+            self.assertEqual(summary["partly_failed_channels"] + summary["failed_channels"], ["r"])
+            [entry] = summary["agent_checks"]
+            self.assertIn("embedded data 'rows' not found on the page", entry["reason"])
+            self.assertIn(reason, entry["reason"])
+            self.assertIn("Look for anything since 2027-01-02", entry["reason"])
+
+    def test_rendered_page_read_after_its_data_request_was_refused(self):
+        """Nothing new on the rendered page is a quiet week, not a failure."""
+        PAGES["/r"] = (200, page("Calls", "<table><tr><td>N-1</td><td>Old call</td><td>June 1, 2026</td></tr></table>" + FILLER))
+        ch = channel("r", "/r", handler="browser", wait_ms=0, embedded_json="rows", row_regex=self.ROWS)
+        refused = mock.Mock(side_effect=scan.urllib.error.HTTPError(ch["url"], 403, "Forbidden", {}, None))
+        with mock.patch.object(scan, "_request", refused):
+            _, summary, items = self.run_scan(profile(ch))
+        self.assertEqual((items, summary["failed_channels"], summary["blocked_channels"], summary["agent_checks"]), ([], [], [], []))
+        self.assertEqual(summary["partly_failed_channels"], [])
 
     def test_rendered_bare_503_fails(self):
         PAGES["/u"] = (503, "<html><body>Service unavailable</body></html>")

@@ -198,7 +198,7 @@ REFUSED_NOTE = "refused by this agent's network"
 
 # Some sites put a bot-protection service in front of their pages. scan.py identifies itself
 # honestly and does not try to get past these. It recognises the challenge pages, so they are
-# reported (a scripted fetch as blocked, a rendered page as handed to the agent) instead of being
+# reported as blocked and handed to the agent, whose own browser tool may load them, instead of being
 # parsed as content. Incapsula answers 200 with a challenge, so status alone is not enough.
 # Whether a site answers with one depends on the network the request comes from.
 # Normal pages behind these services carry some of the same names, so the markers are narrow:
@@ -426,7 +426,7 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
             out = _decompress(out, getattr(r, "headers", None))
             who = _blocked_by(out)
             if who:
-                raise BlockedError(f"blocked by bot protection ({who}). Check it in your own browser")
+                raise BlockedError(f"blocked by bot protection ({who})")
             return out
         except BlockedError:
             raise
@@ -440,7 +440,7 @@ def _request(url: str, data: dict | None = None, headers: dict | None = None, ti
                 except Exception:  # noqa: BLE001
                     who = ""
                 if who:
-                    raise BlockedError(f"HTTP {e.code}, blocked by bot protection ({who}). Check it in your own browser") from e
+                    raise BlockedError(f"HTTP {e.code}, blocked by bot protection ({who})") from e
             if e.code in (400, 401, 403, 404, 422, 429):
                 raise
             last = e
@@ -547,7 +547,7 @@ def _hand_off(ctx: dict, ch: dict, reason: str, kind: str = "browse", path=None,
     """Give a channel to the agent or the user, in a structured list instead of a log phrase.
     kind "browse": the agent checks the page with its own browser tool. kind "read": the agent
     reads the text scan.py saved at `path` against the channel's covers. kind "user": the user
-    checks it in their own browser (the agent's tool must not get around the user's choice).
+    checks it in their own browser.
     The log line keeps the words "check manually" that older instructions look for."""
     url = ch.get("url", "")
     ctx["log"].append(f"{ch['id']}: check manually: {reason}. {url}".rstrip())
@@ -559,6 +559,38 @@ def _hand_off(ctx: dict, ch: dict, reason: str, kind: str = "browse", path=None,
         entry["size"] = size
     ctx.setdefault("user_checks" if kind == "user" else "agent_checks", []).append(entry)
     _set_outcome(ctx, ch, "handed_off")
+
+
+# What the log says when a site turned the scripted request away: a block page that _blocked_by
+# recognizes, or a plain HTTP 403, because some sites refuse scripts without saying why.
+_BLOCK_PAGE_RX = re.compile(r"blocked by bot protection \(([^()]+)\)")
+_PLAIN_403_RX = re.compile(r"failed: .*?HTTP (?:Error )?403\b")
+
+
+def _look_back(ch: dict, ctx: dict, days: int) -> str:
+    """How far back the agent has to read in place of the scanner."""
+    watch = ch.get("handler") == "page" or _is_browser_watch(ch)  # another handler leaves its old snapshot unused
+    seen = ctx.get("state", {}).get("pages", {}).get(ch["id"], {}).get("seen") if watch else ""
+    return f"The scanner last read it on {seen}" if seen else \
+        f"Look for anything since {(_today() - dt.timedelta(days=days)).isoformat()}"
+
+
+def _hand_off_blocked(ch: dict, ctx: dict, new_log: list[str], days: int) -> bool:
+    """Whether the site turned away the request of a channel that failed. Its page then goes to the
+    agent, whose own browser tool may load it. The channel stays failed, so it is retried every run."""
+    if ch.get("handler") not in ("rss", "web", "page", "sitemap", "browser"):
+        return False  # an API has no page to open, and its plain 403 is about the key
+    who = next((m.group(1) for m in map(_BLOCK_PAGE_RX.search, new_log) if m), "")
+    who = who or ("HTTP 403" if any(map(_PLAIN_403_RX.search, new_log)) else "")
+    if not who:
+        return False
+    if any((e["id"], e["url"]) == (ch["id"], ch.get("url", "")) for e in ctx.get("agent_checks", [])):
+        return True
+    what = {"rss": ". This address is a feed, so open the site's page for the same posts, such as its news or program page",
+            "sitemap": ". This address is a sitemap, so open the site's own pages that list its programs"}.get(ch["handler"], "")
+    _hand_off(ctx, ch, f"the site turned away the scripted request ({who}), so open it with your own browser tool{what}. "
+                      f"{_look_back(ch, ctx, days)}")
+    return True
 
 
 AGENT_CHECK_REASON = ("covers asks for more than the watched page (such as linked pages), so the agent checks it "
@@ -1112,6 +1144,7 @@ def h_web(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             if not pages:
                 return []
             _partly_failed(ctx, ch)
+            why = f"page {len(pages) + 1} ({url}) could not be read ({str(e)[:160]}). {_look_back(ch, ctx, ctx['since_days'])}"
             break
         pages.append(url)
         p = _Links(ch.get("use_section_dates", True))
@@ -1275,7 +1308,7 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     cutoff = _today() - dt.timedelta(days=ctx["since_days"])
     entries: list[tuple[str, str]] = []
     todo, n_maps, n_locs = [url], 0, 0
-    fetch_failed, no_child, missed, unread = False, "", [], []
+    fetch_failed, no_child, missed, unread = [], "", [], []
     while todo and n_maps < int(ch.get("max_sitemaps", 10)):
         u = todo.pop(0)
         n_maps += 1
@@ -1283,7 +1316,7 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
             raw = _request(u).decode("utf-8", "replace")
         except Exception as e:  # noqa: BLE001
             ctx["log"].append(f"{ch['id']}: sitemap {u} failed: {e}")
-            fetch_failed = True
+            fetch_failed.append(f"{u}: {str(e)[:160]}")
             continue
         if "<sitemapindex" in raw:
             sp = re.compile(ch.get("sitemap_pattern", "."), re.I)
@@ -1359,7 +1392,8 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
         except Exception as e:  # noqa: BLE001
             ctx["log"].append(f"{ch['id']}: page {loc} failed: {e}")
             if not settled(loc, mod):
-                unread.append(loc)
+                turned_away = isinstance(e, BlockedError) or getattr(e, "code", 0) == 403
+                unread.append(f"{loc} ({str(e)[:160]})" if turned_away else loc)
                 # An address that is gone, blocked or a bare redirect gives the same answer next
                 # time. Any other error may pass, so the page is kept for up to two more runs.
                 tries = ctx.get("state", {}).get("page_tries", {}).get(loc, 0) + 1
@@ -1403,11 +1437,12 @@ def h_sitemap(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     need = int(ch.get("min_matches", 0 if ch.get("newest_sitemaps") else 1))
     matched = list(newest)
     why = ""
-    if fetch_failed and not out:
+    if fetch_failed and not out and not n_locs:
         pass  # logged above, and counted as a failed channel
     elif fetch_failed:
         _partly_failed(ctx, ch)
-        why = f"a child sitemap could not be read, so pages beyond the {len(matched)} matching ones may be missing (see the log)"
+        why = (f"{len(fetch_failed)} of its child sitemaps could not be read, so pages beyond the {len(matched)} matching ones may be "
+               f"missing ({', '.join(fetch_failed)}). {_look_back(ch, ctx, ctx['since_days'])}")
     elif not n_locs:
         why = no_child or "no address could be read from it, so its format may have changed"
     elif len(matched) < need:
@@ -1473,7 +1508,8 @@ def _due_dates(text: str) -> tuple[list[str], list[str]]:
 # ------------------------------------------------------------------ page watch
 # One core for `page` channels (fetched HTML) and for `browser` channels with no extraction field
 # (rendered text). Snapshots in the state file carry the comparison scheme `v`; a snapshot with
-# another scheme, or made by another handler, becomes a new baseline without a report.
+# another scheme, or made by another handler, becomes a new baseline without a report. After a
+# change of handler the agent reads the page once.
 PAGE_SCHEME = 2
 PAGE_MAX_CHARS = 200_000
 PAGE_MAX_LINES = 5_000
@@ -1608,10 +1644,18 @@ def _watch_text(ch: dict, ctx: dict, title: str, lines: list[str], url: str, how
     ctx.setdefault("pages", {})[cid] = snap
     if not prev or not prev.get("fp"):
         ctx["log"].append(f"{cid}: page now watched")
+        if ctx["state"].get("last_run", {}).get(cid):  # it was a feed or a list before, or could not be read until now
+            _hand_off(ctx, ch, "first read of this page, so what is new on it cannot be told: read it against the channel's "
+                               f"covers. {_look_back(ch, ctx, ctx['since_days'])}",
+                      path=_write_snapshot(ctx, cid, text), size=len(text))
         return [_rec(doc_type="page now watched", text=text[:1500], **base)]
     if prev.get("v") != PAGE_SCHEME or prev.get("how", how) != how:
         ctx["log"].append(f"{cid}: new baseline (the comparison method or handler changed since "
                           f"{prev.get('seen', 'the last run')}), not reported as a change")
+        if prev.get("how", how) != how:
+            _hand_off(ctx, ch, f"first read with handler {ch.get('handler')!r}, so changes since {prev.get('seen', 'the last run')} "
+                               "cannot be told: read the page against the channel's covers",
+                      path=_write_snapshot(ctx, cid, text), size=len(text))
         return []
     new_loose = set(loose) - set(prev.get("loose", loose))  # an older snapshot has no "loose"
     if prev["fp"] == fp and not new_loose:
@@ -1745,16 +1789,23 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     With `embedded_json` set, the records the page embeds are read without a browser first, and
     rendering is only the fallback. Without Playwright the channel is reported as a manual check."""
     url = ch["url"]
+    first = ""  # what the hand-off says about embedded data that could not be read
+    then = "" if _is_browser_watch(ch) else f". {_look_back(ch, ctx, ctx['since_days'])}"
     if ch.get("embedded_json"):
         if not _allowed(url, ch, prof, ctx):
             return []
         got = _embedded_records(ch, ctx)
         if got is not None:
             return got
+        # The records are kept by date, so the next run has to reach back over these days, unless
+        # the rendered page shows them.
+        _partly_failed(ctx, ch)
+        unread = ctx["log"][-1].split(": ", 1)[1].rstrip(".")
+        first = f"{unread}, and "
         ctx["log"].append(f"{ch['id']}: falling back to rendering the page")
     if not playwright_available():
-        _hand_off(ctx, ch, "Playwright is not installed here (pip install playwright, then "
-                           "python3 -m playwright install chromium)")
+        _hand_off(ctx, ch, f"{first}Playwright is not installed here (pip install playwright, then "
+                           f"python3 -m playwright install chromium){then}")
         return []
     if not _allowed(url, ch, prof, ctx):
         return []
@@ -1767,15 +1818,17 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
         # on, so this is a hand-off for the agent's own browser tool, not a failure. Repeated
         # challenges are counted in cmd_scan (state "challenges", failing kind "challenge").
         ctx.setdefault("challenged", set()).add(ch["id"])
-        _hand_off(ctx, ch, f"the rendered page answered a bot-protection screen ({who})")
+        if not _is_browser_watch(ch):
+            _partly_failed(ctx, ch)  # rows are kept by date, and only a watched page has a snapshot to compare with
+        _hand_off(ctx, ch, f"the rendered page answered a bot-protection screen ({who}). {_look_back(ch, ctx, ctx['since_days'])}")
         return []
     try:
         with sync_playwright() as pw:
             try:
                 browser = pw.chromium.launch()
             except Exception as e:  # noqa: BLE001
-                _hand_off(ctx, ch, f"Chromium is not available to Playwright ({str(e)[:80]}); run "
-                                   "python3 -m playwright install chromium")
+                _hand_off(ctx, ch, f"{first}Chromium is not available to Playwright ({str(e)[:80]}); run "
+                                   f"python3 -m playwright install chromium{then}")
                 return []
             page = browser.new_page(user_agent=UA)
             # Wait for the load event, then give network idle a short chance: pages with tracking
@@ -1831,7 +1884,7 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
     except Exception as e:  # noqa: BLE001
         ctx["log"].append(f"{ch['id']}: rendering failed: {str(e)[:160]}")
         _set_outcome(ctx, ch, "failed")
-        _hand_off(ctx, ch, "the page could not be rendered here")
+        _hand_off(ctx, ch, f"{first}the page could not be rendered here{then}")
         return []
     out = []
     today = _today()
@@ -1849,6 +1902,11 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
         else:
             groups = [{k: (v or "").strip() for k, v in m.groupdict().items()}
                       for m in re.finditer(ch["row_regex"], text, re.M)]
+        if not groups:
+            _partly_failed(ctx, ch)
+        elif first:  # the rendered page showed the records that the plain request could not read
+            ctx["partial"].discard(ch["id"])
+            _set_outcome(ctx, ch, "ok")
         flt = ch.get("filter")  # e.g. {field = "category", regex = "Limited Submission"}
         if flt:
             frx = re.compile(flt["regex"], re.I)
@@ -1873,7 +1931,7 @@ def h_browser(ch: dict, prof: dict, ctx: dict) -> list[dict]:
                             text=g.get("desc", ""), evidence="page"))
         ctx["log"].append(f"{ch['id']}: rendered page, {matched} rows matched, {len(out)} kept, {dropped} dropped by date")
         if not matched:
-            _hand_off(ctx, ch, "no rows matched on the rendered page; the layout may have changed")
+            _hand_off(ctx, ch, f"{first}no rows matched on the rendered page; the layout may have changed{then}")
     elif ch.get("link_pattern"):
         pat = re.compile(ch["link_pattern"], re.I)
         seen = set()
@@ -2236,9 +2294,12 @@ def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -
             lines.append(f"- {e['name']}: {e['reason']}. {e['url']}")
         lines.append("")
     if ctx.get("blocked_channels"):
-        lines += ["## Blocked by bot protection: check these in your own browser", ""]
+        lines += ["## Sites that turned away the scripted request", "",
+                  "The agent opens these with its own browser tool first. Check one in your own browser only when "
+                  "the agent has no browser tool or is turned away too.", ""]
         for ch in ctx["blocked_channels"]:
-            lines.append(f"- {ch.get('name', ch['id'])}: {ch.get('url', '')}")
+            what = {"rss": " (a feed, so open the site's own page)", "sitemap": " (a sitemap, so open the site's own page)"}
+            lines.append(f"- {ch.get('name', ch['id'])}: {ch.get('url', '')}{what.get(ch.get('handler'), '')}")
         lines.append("")
     if ctx.get("refused_channels"):
         lines += ["## Refused by this agent's network: check these in your own browser", "",
@@ -2250,19 +2311,27 @@ def render(items: list[dict], ctx: dict, prof: dict, args, manual: list[dict]) -
         lines.append("")
     if ctx.get("failing_channels"):
         lines += ["## Channels failing several scans in a row", "",
-                  "These are still retried every run. Open each in your own browser: if it is down for you "
-                  "too, leave it; if it works for you, see the advice for its kind of failure.", ""]
+                  "These are still retried every run. Each line says what may help.", ""]
         advice = {"refused": "this agent's network refuses the site: consider a browser check-in",
-                  "blocked": "bot protection: consider a browser check-in",
+                  "blocked": "the site turns away scripted requests from here: if the agent can read the page that shows "
+                             "the calls, make it a rendered page watch of that page, otherwise a browser check-in "
+                             "(\"2a\" in references/setup.md)",
+                  "blocked rendering": "the site turns away scan.py's rendering from here: nothing to change while the agent "
+                                       "can read the page, otherwise make it a browser check-in",
                   "no key": "its API key was not found (run: scan.py credentials)",
-                  "error": "the site did not answer or returned an error",
+                  "error": "the site did not answer or returned an error: open it in your own browser. If it is down for "
+                           "you too, leave it. If it works for you, it needs a different route",
+                  "API error": "the service did not answer or returned an error, see the run log",
                   "thin": 'the page looks built by JavaScript: try handler = "browser"',
                   "challenge": "the site answers scan.py's rendering with a bot-protection screen every run "
-                               "from here; if the agent's own browser tool is also blocked, make it a browser "
-                               "check-in in this profile"}
+                               "from here: nothing to change while the agent can read the page, otherwise make it a "
+                               "browser check-in in this profile"}
+        rendered = {c["id"] for c in prof["channel"] if c.get("handler") == "browser"}
         for f in ctx["failing_channels"]:
+            kind = "blocked rendering" if f["kind"] == "blocked" and f["id"] in rendered else \
+                "API error" if f["kind"] == "error" and not f["url"] else f["kind"]
             lines.append(f"- {f['name']}: {f['count']} scans in a row since {f['since']} "
-                         f"({advice.get(f['kind'], f['kind'])}). {f['url']}")
+                         f"({advice.get(kind, kind)}). {f['url']}")
         lines.append("")
     if manual:
         lines += ["## Channels for the email sweep or manual check", ""]
@@ -2517,7 +2586,9 @@ def cmd_scan(prof: dict, args) -> int:
                 ctx["since_days"] = max(args.since_days, min(gap, 90))
                 ctx["log"].append(f"{ch['id']}: window widened to {gap} days, back to {last}" if gap <= 90 else
                                   f"{ch['id']}: last fully read on {last}, but the window is {ctx['since_days']} days, so anything older was not read")
-        ctx["wider"] = ctx.get("wider") or ctx["since_days"] > args.since_days
+        window = ctx["since_days"]
+        ctx.get("outcome", {}).pop(ch["id"], None)  # from another channel, when an id was used twice by mistake
+        ctx["wider"] = ctx.get("wider") or window > args.since_days
         got = _run_handler(h, ch, prof, ctx)
         ctx["since_days"] = args.since_days
         items += got
@@ -2525,7 +2596,7 @@ def cmd_scan(prof: dict, args) -> int:
         outcome = ctx.get("outcome", {}).get(ch["id"])
         kind = "error"
         did_fail = channel_failed(got, new_log, outcome)
-        if did_fail and any("blocked by bot protection" in m for m in new_log):
+        if did_fail and _hand_off_blocked(ch, ctx, new_log, window):
             blocked.append(ch)
             kind = "blocked"
         if any(REFUSED_NOTE in m for m in new_log):
@@ -2672,7 +2743,7 @@ def cmd_scan(prof: dict, args) -> int:
     handed = {e["id"] for e in ctx.get("agent_checks", []) + ctx.get("user_checks", [])}
     ctx["partial_banner"] = [] if network_down else partial
     ctx["failed_channels"] = failed
-    ctx["failed_banner"] = [cid for cid in failed if cid not in handed]
+    ctx["failed_banner"] = [cid for cid in failed if cid not in handed or cid in {c["id"] for c in blocked}]
     ctx["blocked_channels"] = blocked
     ctx["refused_channels"] = refused
     ctx["network_down"] = network_down
